@@ -310,6 +310,7 @@ extern "C" bool native_adreno_surface_fence(uint64_t first_pa,uint64_t mid_pa,ui
 extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));
 extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface) __attribute__((weak_import));
 extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));
+extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t *recovery_epoch) __attribute__((weak_import));
 // Panel power/blank state exported for TouchProbe: 0 = panel on, 1 = panel off or blanked.
 extern "C" {volatile uint32_t native_legacy_panel_off=0;}
 static bool gPanelBlanked=false;
@@ -895,11 +896,23 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         NativeAdrenoSurfaceFenceInfo sfi={};
         bool known=false;
+        bool lockFreeOnly=false;
         const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);
         if(useE1Query) {
             known=native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi);
             submitted=sfi.global_submitted;retired=sfi.global_retired;
             detail[0]=sfi.ring_done[0];detail[1]=sfi.ring_done[1];detail[2]=sfi.detail_state;
+            if(!known && sfi.detail_state==1 && fenceCaptured && gopSurfaceFence && e1HaveSurf &&
+               !(e1Flags&((1u<<0)|(1u<<4))) && &native_adreno_ring_done_lockfree!=nullptr) {
+                uint32_t lfDone[2]={0,0},lfEpoch=0;
+                if(native_adreno_ring_done_lockfree(lfDone,&lfEpoch) && lfEpoch==e1SurfEpoch) {
+                    sfi.ring_done[0]=lfDone[0];sfi.ring_done[1]=lfDone[1];
+                    sfi.recovery_epoch=lfEpoch;
+                    detail[0]=lfDone[0];detail[1]=lfDone[1];detail[2]=2;
+                    known=true;
+                    lockFreeOnly=true;
+                }
+            }
         } else {
             known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
                 (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
@@ -921,7 +934,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 }
             }
         }
-        const bool globalDone=known && fenceCaptured && int32_t(retired-fenceTarget)>=0;
+        const bool globalDone=!lockFreeOnly && known && fenceCaptured && int32_t(retired-fenceTarget)>=0;
         bool surfDone=globalDone;
         if(useE1Query && known && e1HaveSurf) {
             if(sfi.recovery_epoch!=e1SurfEpoch) {
@@ -1001,7 +1014,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));
             fenceWatchArmed=true;
             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
-            fenceTimer->setTimeoutUS(2000);
+            fenceTimer->setTimeoutUS(8000);
         } else {
             fenceTimer->setTimeoutUS(200);
         }
