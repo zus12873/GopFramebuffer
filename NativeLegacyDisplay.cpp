@@ -425,6 +425,7 @@ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
 // macOS: the family's swap-info sender (swap_info_notify_dispatch_gated, bound by the build) and this kernel's own async result
 // sender (protected in IOUserClient.h).
 extern "C" void native_legacy_swap_info_dispatch(void *display,void *blob);
+extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display,uint32_t swapID,uint64_t time1,uint64_t time2);
 IOReturn nativeSendAsyncResult(io_user_reference_t *reference,IOReturn result,io_user_reference_t *args,UInt32 count,IOOptionBits options)
     __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
 // macOS reads the display's modes from its timing and color elements (CoreDisplay, WindowServer): IOAVFamily's constructors, bound
@@ -543,6 +544,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // client queue (kLegacyVsyncClients) never changes while the sender walks it.
     IOTimerEventSource *vsyncTimer=nullptr;
     uint64_t vsyncInterval=0,vsyncNext=0,vsyncPllAnchor=0,vsyncPllMaxSlew=0;
+    uint64_t measuredPeriod=0,lastConfirmedLatchAbs=0;
+    native_timed_present::PeriodEstimator periodEst={};
     uint64_t latchLeadAbs=0,latchPollAbs=0;
     uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0;
     unsigned vsyncHz=0;
@@ -710,7 +713,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint64_t horizon=0;nanoseconds_to_absolutetime(1000000000ull,&horizon);
         const uint64_t nowCont=mach_continuous_time();
         const uint64_t nowAbs=mach_absolute_time();
-        const native_timed_present::Clock clock={nowAbs,nowCont,vsyncPllAnchor,vsyncInterval,horizon,validatedMachAt(request),false};
+        const uint64_t effPeriod=measuredPeriod?measuredPeriod:vsyncInterval;
+        const native_timed_present::Clock clock={nowAbs,nowCont,vsyncPllAnchor,effPeriod,horizon,validatedMachAt(request),false,measuredPeriod!=0};
         const auto d=native_timed_present::decide(requested,clock);
         if(native_timed_present::due(d))return false;
         timedKickDeferred=true;
@@ -1178,6 +1182,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         if(!pending) {
+            if(!late && vsyncInterval) {
+                if(periodEst.observe(latchNow,lastConfirmedLatchAbs,vsyncInterval)) {
+                    measuredPeriod=periodEst.measured;
+                }
+                lastConfirmedLatchAbs=latchNow;
+            } else {
+                periodEst.spanCount=0;
+                lastConfirmedLatchAbs=0;
+            }
             uint64_t requested=0;
             memcpy(&requested,reinterpret_cast<const unsigned char *>(latchRequest)+kRequestSwapInfoA,sizeof(requested));
             const uint64_t nowCont=mach_continuous_time();
@@ -1185,6 +1198,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             const uint64_t shownCont=native_timed_present::continuousTime(latchNow,nowAbs,nowCont);
             const unsigned bin=native_timed_present::lagBin(requested,shownCont,vsyncInterval);
             __atomic_fetch_add(&native_legacy_frame_lag[bin],1u,__ATOMIC_RELAXED);
+        } else {
+            periodEst.spanCount=0;
+            lastConfirmedLatchAbs=0;
         }
 #endif
         if(phase1) {
@@ -1361,7 +1377,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void stopVsync() {
         if(latchTimer)latchTimer->cancelTimeout();
-        vsyncPllAnchor=0;latchCoarseWake=false;
+        vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         if(!vsyncTimer)return;
         vsyncTimer->cancelTimeout();
         if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
@@ -1412,7 +1428,7 @@ public:
         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
-        vsyncPllAnchor=0;latchCoarseWake=false;
+        vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         directOn=false;gPanelBlanked=false;
         if(logicalPM){PMstop();logicalPM=false;}
         primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
@@ -1800,7 +1816,8 @@ public:
         transferred=false;gpuBypass=true;kickSwapQueue();
     }
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
-    uint64_t pendingSwapTime;   // no initializer: IOKit objects are zero-allocated
+    uint64_t pendingSwapTime;    // no initializer: IOKit objects are zero-allocated
+    uint64_t pendingSwapAbsTime; // mach_absolute_time for relbufinfo_notify_dispatch
     bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
         unsigned retire=0,cpuPresent=0;
         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
@@ -1815,9 +1832,10 @@ public:
         // Requested_presentation abs->cont via _kern_ingest_timestamp (0x1b5edca10), and _FrameInfoNotifyFunc
         // (0x1b5ee0b28) -> _adjust_ni_timestamp (0x1b5edfedc) -> _kern_egest_timestamp (0x1b5edca54) converts
         // Presentation_time & Requested_presentation cont->abs (matching SwitchFrameInfo.h:10-13).
+        const uint64_t nowAbs=mach_absolute_time();
+        pendingSwapAbsTime=confirmedTime?confirmedTime:nowAbs;
         if(confirmedTime) {
             const uint64_t nowCont=mach_continuous_time();
-            const uint64_t nowAbs=mach_absolute_time();
             pendingSwapTime=native_timed_present::continuousTime(confirmedTime,nowAbs,nowCont);
         } else {
             pendingSwapTime=0;
@@ -1827,6 +1845,7 @@ public:
 #endif
         IOMobileFramebufferLegacy::completeCurrentSwap();
         pendingSwapTime=0;
+        pendingSwapAbsTime=0;
         native_legacy_retirement_observed(this);
         return true;
     }
@@ -1852,7 +1871,7 @@ public:
         if(latchTimer)latchTimer->cancelTimeout();
         if(latchRequest && phase1){Phase1Write update;obsInc(4);}
         latchRequest=nullptr;pendingSlot=-1;pendingE1={};
-        vsyncPllAnchor=0;latchCoarseWake=false;
+        vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         clearStaged();
         for(auto &tk:takenSwaps)tk={};
         scanReturn.reset();
@@ -1888,12 +1907,25 @@ public:
         }
         return cached!=0;
     }
+    static bool legacyRelbufInfoEnabled() {
+        static int cached=-1;
+        if(cached<0) {
+            static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="legacy-relbuf-info";
+            unsigned v=1;PE_parse_boot_argn(kArg,&v,sizeof v);
+            cached=(v!=0)?1:0;
+        }
+        return cached!=0;
+    }
     IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *,uint32_t) override {
         auto self=reinterpret_cast<unsigned char *>(this);
         const unsigned char *swap=nullptr;memcpy(&swap,self+kLegacyCurrentSwap,sizeof(swap));
         uint32_t dropped=0;
         if(swap)memcpy(&dropped,swap+kRequestDropReasons,4);
         if(!swap || dropped)return kIOReturnUnsupported;
+        if(swapID && legacyRelbufInfoEnabled()) {
+            const uint64_t absTs=pendingSwapAbsTime?pendingSwapAbsTime:mach_absolute_time();
+            (void)native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs);
+        }
         SwapInfo &info=swapInfo[swapInfoWrite];
         info={};info.swapID=swapID;
         if(legacySwapTimeEnabled()) info.words[0]=pendingSwapTime;
@@ -2130,6 +2162,7 @@ public:
                 if(valid)publishDisplayContainer(width,height);
                 // The panel is always connected: reported plugged in, as Apple's virtual-machine display does in start_hardware. While the
                 // state stays unplugged, WindowServer keeps this display disabled and composites a virtual main display (macOS-DroidVM).
+                if(valid && legacyRelbufInfoEnabled())setProperty("SupportRelbufInfoCb",1ULL,32);
                 if(valid)native_legacy_hotplug_notify(this,1);
 #endif
             }
