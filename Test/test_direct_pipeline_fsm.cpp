@@ -420,7 +420,7 @@ struct PipelineDisplay {
             const bool useSurf = gopSurfaceFence && e1HaveSurf && !(e1Flags & ((1u << 0) | (1u << 4)));
             fenceWatchArmed = true;
             gpu->armWatch(e1SurfTarget[0], e1SurfTarget[1], fenceTarget, useSurf);
-            fenceTimer.setTimeoutUS(8000);
+            fenceTimer.setTimeoutUS(12000);
         } else {
             fenceTimer.setTimeoutUS(200);
         }
@@ -687,7 +687,7 @@ void testFiveStatePipelineAndZeroUsHandoff()
     d.enqueueAndValidate(&r2);
     d.kickOnce();
     assert(d.transferred && d.latchRequest == nullptr && d.fenceFor == &r2 && d.fenceWatchArmed);
-    assert(d.fenceTimer.timeoutUs == 8000);
+    assert(d.fenceTimer.timeoutUs == 12000);
     d.nowAbs += 1500000;  // 1.5 ms GPU render
     gpu.nextInfo.ring_done[0] = 11;
     gpu.nextInfo.global_retired = 11;
@@ -904,7 +904,7 @@ void testCancelTimeoutStopAndKillSwitches()
         assert(gpu.unregisterCalls == 1 && !d.fenceWakeSourceAlive && d.directBoot && d.shownSlot == -1);
     }
 
-    // 2. Timer fallback (8000 us safety net) when IRQ misses, plus gop-fence-irq=0 and gop-direct-pipeline=0 kill-switches.
+    // 2. Timer fallback (12000 us safety net) when IRQ misses, plus gop-fence-irq=0 and gop-direct-pipeline=0 kill-switches.
     {
         FakeGpu gpu;
         PipelineDisplay d;
@@ -915,7 +915,7 @@ void testCancelTimeoutStopAndKillSwitches()
         gpu.nextInfo = {5, 4, {4, 0}, {5, 0}, 0, 2};
         FakeSwapRequest r1{&s[0], 0, nullptr, 1};
         d.enqueueAndValidate(&r1); d.kickOnce();
-        assert(d.fenceWatchArmed && d.fenceTimer.timeoutUs == 8000);
+        assert(d.fenceWatchArmed && d.fenceTimer.timeoutUs == 12000);
         // Simulate missed IRQ: GPU finished, safety timer fires!
         gpu.nextInfo.ring_done[0] = 5; gpu.nextInfo.global_retired = 5;
         d.fenceTick(false);
