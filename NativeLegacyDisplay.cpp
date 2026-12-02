@@ -68,7 +68,7 @@ extern "C" {volatile uint32_t native_legacy_surfaces[14];}
 // [5] latch total (us, for the mean), [6] surfaces let go, [7] swaps that fell back to the copy, [8] flips back to the boot memory,
 // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
 // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
-extern "C" {volatile uint32_t native_legacy_direct[14];}
+extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}
 // Direct scanout v3 (40 u64, backward-compatible prefix [0..34] with v2):
 // [0]=3; [19..25] active confirmed intervals in units of period; [26..30] 5 paths;
 // [31] first confirmations; [32] rate changes; [33] invalid clock intervals;
@@ -1003,7 +1003,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             fenceFor=nullptr;return true;
         }
-        if(!fenceSince) {fenceSince=mach_absolute_time();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);if(&sheng_gpu_note_display_wait)sheng_gpu_note_display_wait();}
+        if(!fenceSince) {fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);if(&sheng_gpu_note_display_wait)sheng_gpu_note_display_wait();}
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
         if(ns>=250000000ull && !fenceSlow) {
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
@@ -1016,7 +1016,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));
             fenceWatchArmed=true;
             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
-            fenceTimer->setTimeoutUS(8000);
+            fenceTimer->setTimeoutUS(12000);
         } else {
             fenceTimer->setTimeoutUS(200);
         }
