@@ -2280,7 +2280,9 @@ public:
     // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
     // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published
     // above; the active size stays the GOP mode the backend scans out.
-    uint32_t colorRemapMode=6;   // what the family's get_color_remap_mode answers before any change
+    // Real Apple Silicon Macs report 0 (no color remap); a non-zero value makes QuartzCore's IOMFBDisplay::copy_surface()
+    // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
+    uint32_t colorRemapMode=0;
     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
         if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
