@@ -2290,12 +2290,25 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}
-    // No gamma hardware: the scanout is the surface as given. The family's get_gamma_table keeps answering unsupported.
-    IOReturn setGammaTable(void *) override {return kIOReturnSuccess;}
+    // No gamma or color-matrix hardware: the scanout is the surface as given. By default (legacy-hw-color=0),
+    // answer kIOReturnUnsupported (matching the family's base get_gamma_table / set_gamma_table / swap_set_color_matrix)
+    // so CoreDisplay and WindowServer fall back to GPU shader Night Shift / ColorSync transforms instead of assuming
+    // hardware applied them. Pass legacy-hw-color=1 to restore the legacy virtual-display no-op kIOReturnSuccess.
+    int8_t hwColorCached=-1;
+    bool legacyHwColorEnabled() {
+        int8_t cached=__atomic_load_n(&hwColorCached,__ATOMIC_ACQUIRE);
+        if(cached<0) {
+            static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="legacy-hw-color";
+            unsigned v=0;PE_parse_boot_argn(kArg,&v,sizeof v);
+            cached=(v!=0)?1:0;
+            __atomic_store_n(&hwColorCached,cached,__ATOMIC_RELEASE);
+        }
+        return cached!=0;
+    }
+    IOReturn setGammaTable(void *) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}
     IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}
     IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}
-    // No color matrix hardware either; the compositor's matrix is accepted, as the virtual-machine display accepts it.
-    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return kIOReturnSuccess;}
+    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}
 #endif
 #define LEAF(n) __attribute__((noreturn,noinline)) void opaque##n() override { native_legacy_backend_guard(n,this,__builtin_return_address(0)); }
     NATIVE_LEGACY_LEAVES(LEAF)
