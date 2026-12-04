@@ -29,11 +29,28 @@ static inline int native_legacy_blank_state(uint32_t updated,
 
 // IOSurface rows and allocation have independent alignment. Copy visible
 // pixels only, after bounding every row in the real memory descriptor.
+// bpp is 4 for 32-bit BGRA/'&BGA' and 8 for 64-bit half-float 'RGhA'.
+static inline int native_legacy_surface_bounds_bpp(uint32_t width, uint32_t height,
+    uint32_t bpp, uint64_t stride, uint64_t allocation, uint64_t descriptorBytes) {
+    if (!width || !height || width>16384 || height>16384 || (bpp!=4 && bpp!=8) ||
+        stride<(uint64_t)width*bpp || stride>UINT64_MAX/height) return 0;
+    return allocation>=stride*height && descriptorBytes>=allocation;
+}
 static inline int native_legacy_surface_bounds(uint32_t width,uint32_t height,
     uint64_t stride,uint64_t allocation,uint64_t descriptorBytes) {
-    if (!width || !height || width>16384 || height>16384 ||
-        stride<(uint64_t)width*4 || stride>UINT64_MAX/height) return 0;
-    return allocation>=stride*height && descriptorBytes>=allocation;
+    return native_legacy_surface_bounds_bpp(width,height,4,stride,allocation,descriptorBytes);
+}
+// Validate a non-empty {x, y, w, h} rectangle inside (boundW, boundH) without
+// 32-bit addition overflow (e.g., negative signed coordinates wrapped to u32).
+static inline int native_legacy_rect_in_bounds(const uint32_t rect[4],
+    uint64_t boundW, uint64_t boundH) {
+    if (!rect || !rect[2] || !rect[3] || boundW>16384 || boundH>16384 ||
+        rect[0]>16384 || rect[1]>16384 || rect[2]>16384 || rect[3]>16384) return 0;
+    return (uint64_t)rect[0]+rect[2]<=boundW && (uint64_t)rect[1]+rect[3]<=boundH;
+}
+static inline int native_legacy_is_full_rect(const uint32_t rect[4],
+    uint32_t width, uint32_t height) {
+    return rect && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
 }
 
 // The GOP destination is device memory: use aligned scalar pixel stores,
@@ -178,4 +195,114 @@ static inline uint64_t native_legacy_copy_diff(volatile void *destination,
         }
     }
     return stored;
+}
+
+// Validate buffers and rectangles for scaled/cropped/letterboxed single-layer
+// blits into 32-bit aligned device scanout memory.
+static inline int native_legacy_scaled_layout(volatile void *destination,
+    uint64_t destinationBytes, uint64_t destinationStride,
+    uint32_t displayW, uint32_t displayH,
+    const void *source, uint64_t sourceBytes, uint64_t sourceStride,
+    uint32_t sourceBpp, const uint32_t srcRect[4], const uint32_t dstRect[4]) {
+    uintptr_t dst=(uintptr_t)destination, src=(uintptr_t)source;
+    if (!dst || !src || (dst&3) || (destinationStride&3) ||
+        !native_legacy_surface_bounds(displayW,displayH,destinationStride,destinationBytes,destinationBytes) ||
+        !native_legacy_rect_in_bounds(dstRect,displayW,displayH) ||
+        !native_legacy_rect_in_bounds(srcRect,16384,16384) ||
+        !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],
+            sourceBpp,sourceStride,sourceBytes,sourceBytes) ||
+        destinationBytes>UINTPTR_MAX || sourceBytes>UINTPTR_MAX ||
+        dst>UINTPTR_MAX-destinationBytes || src>UINTPTR_MAX-sourceBytes) return 0;
+    return 1;
+}
+
+// Clear letterbox/pillarbox margins outside dstRect with strictly 32-bit aligned
+// device stores, touching each margin pixel once and leaving dstRect untouched.
+static inline void native_legacy_clear_margins(uintptr_t dst,
+    uint64_t destinationStride, uint32_t displayW, uint32_t displayH,
+    const uint32_t dstRect[4], uint32_t fill) {
+    const uint32_t dstX=dstRect[0], dstY=dstRect[1];
+    const uint32_t dstEndX=dstX+dstRect[2], dstEndY=dstY+dstRect[3];
+    for (uint32_t row=0;row<dstY;++row) {
+        volatile uint32_t *out=(volatile uint32_t *)(dst+(uint64_t)row*destinationStride);
+        for (uint32_t col=0;col<displayW;++col) out[col]=fill;
+    }
+    if (dstX || dstEndX<displayW) {
+        for (uint32_t row=dstY;row<dstEndY;++row) {
+            volatile uint32_t *out=(volatile uint32_t *)(dst+(uint64_t)row*destinationStride);
+            for (uint32_t col=0;col<dstX;++col) out[col]=fill;
+            for (uint32_t col=dstEndX;col<displayW;++col) out[col]=fill;
+        }
+    }
+    for (uint32_t row=dstEndY;row<displayH;++row) {
+        volatile uint32_t *out=(volatile uint32_t *)(dst+(uint64_t)row*destinationStride);
+        for (uint32_t col=0;col<displayW;++col) out[col]=fill;
+    }
+}
+
+// Scaled/letterboxed single-layer blit (srcRect -> dstRect) using center-sampled
+// 32.32 fixed-point DDA and strictly 32-bit aligned scalar device stores.
+// isHalf=0 copies 32-bit BGRA/'&BGA'; isHalf=1 converts 64-bit 'RGhA' via halfLut.
+static inline int native_legacy_blit_scaled(volatile void *destination,
+    uint64_t destinationBytes, uint64_t destinationStride,
+    uint32_t displayW, uint32_t displayH,
+    const void *source, uint64_t sourceBytes, uint64_t sourceStride,
+    const uint32_t srcRect[4], const uint32_t dstRect[4],
+    int isHalf, const uint8_t *halfLut, uint32_t background) {
+    if ((isHalf && !halfLut) || !native_legacy_scaled_layout(destination,destinationBytes,
+            destinationStride,displayW,displayH,source,sourceBytes,sourceStride,
+            isHalf?8U:4U,srcRect,dstRect)) return 0;
+    const uintptr_t dst=(uintptr_t)destination, src=(uintptr_t)source;
+    native_legacy_clear_margins(dst,destinationStride,displayW,displayH,dstRect,background);
+    const uint32_t srcX=srcRect[0], srcY=srcRect[1], srcW=srcRect[2], srcH=srcRect[3];
+    const uint32_t dstX=dstRect[0], dstY=dstRect[1], dstW=dstRect[2], dstH=dstRect[3];
+    const uint64_t stepX=((uint64_t)srcW<<32)/dstW;
+    const uint64_t stepY=((uint64_t)srcH<<32)/dstH;
+    const uint64_t baseX=((uint64_t)srcX<<32)+(stepX>>1);
+    uint64_t accY=((uint64_t)srcY<<32)+(stepY>>1);
+    for (uint32_t dy=0;dy<dstH;++dy,accY+=stepY) {
+        const uint32_t sy=(uint32_t)(accY>>32);
+        const unsigned char *in=(const unsigned char *)(src+(uint64_t)sy*sourceStride);
+        volatile uint32_t *out=(volatile uint32_t *)(dst+(uint64_t)(dstY+dy)*destinationStride)+dstX;
+        uint64_t accX=baseX;
+        if (!isHalf) {
+            for (uint32_t dx=0;dx<dstW;++dx,accX+=stepX) {
+                const uint32_t sx=(uint32_t)(accX>>32);
+                uint32_t value;
+                __builtin_memcpy(&value,in+(uint64_t)sx*4,4);
+                out[dx]=value;
+            }
+        } else {
+            for (uint32_t dx=0;dx<dstW;++dx,accX+=stepX) {
+                const uint32_t sx=(uint32_t)(accX>>32);
+                uint64_t p;
+                __builtin_memcpy(&p,in+(uint64_t)sx*8,8);
+                const uint32_t r=(uint32_t)(p&0xffffU), g=(uint32_t)((p>>16)&0xffffU), b=(uint32_t)((p>>32)&0xffffU);
+                const uint32_t rv=(r&0x8000U)?0U:(uint32_t)halfLut[r];
+                const uint32_t gv=(g&0x8000U)?0U:(uint32_t)halfLut[g];
+                const uint32_t bv=(b&0x8000U)?0U:(uint32_t)halfLut[b];
+                out[dx]=0xff000000U|(rv<<16)|(gv<<8)|bv;
+            }
+        }
+    }
+    return 1;
+}
+
+static inline int native_legacy_blit_scaled_bgra(volatile void *destination,
+    uint64_t destinationBytes, uint64_t destinationStride,
+    uint32_t displayW, uint32_t displayH,
+    const void *source, uint64_t sourceBytes, uint64_t sourceStride,
+    const uint32_t srcRect[4], const uint32_t dstRect[4], uint32_t background) {
+    return native_legacy_blit_scaled(destination,destinationBytes,destinationStride,
+        displayW,displayH,source,sourceBytes,sourceStride,srcRect,dstRect,0,(const uint8_t *)0,background);
+}
+
+static inline int native_legacy_blit_scaled_half(volatile void *destination,
+    uint64_t destinationBytes, uint64_t destinationStride,
+    uint32_t displayW, uint32_t displayH,
+    const void *source, uint64_t sourceBytes, uint64_t sourceStride,
+    const uint32_t srcRect[4], const uint32_t dstRect[4],
+    const uint8_t *halfLut, uint32_t background) {
+    return native_legacy_blit_scaled(destination,destinationBytes,destinationStride,
+        displayW,displayH,source,sourceBytes,sourceStride,srcRect,dstRect,1,halfLut,background);
 }
