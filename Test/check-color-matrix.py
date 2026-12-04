@@ -76,15 +76,15 @@ struct Display {
 };
 
 int main() {
-    // 1. Default (legacy-hw-color absent): both gamma and color matrix answer kIOReturnUnsupported
-    //    so CoreDisplay/WindowServer perform GPU shader Night Shift / ColorSync transforms.
+    // 1. Default (legacy-hw-color absent): both gamma and color matrix answer kIOReturnSuccess
+    //    so macOS WindowServer does not spin-loop retrying swapSetColorMatrix every ~18 ms.
     gBootArg = BootArgMock{false, 0, 0};
     {
         Display d;
-        assert(d.setGammaTable(nullptr) == kIOReturnUnsupported);
-        assert(d.swapSetColorMatrix(nullptr, 0, 0) == kIOReturnUnsupported);
-        assert(d.setGammaTable(reinterpret_cast<void *>(0x1000)) == kIOReturnUnsupported);
-        assert(d.swapSetColorMatrix(reinterpret_cast<void *>(0x2000), 1, 2) == kIOReturnUnsupported);
+        assert(d.setGammaTable(nullptr) == kIOReturnSuccess);
+        assert(d.swapSetColorMatrix(nullptr, 0, 0) == kIOReturnSuccess);
+        assert(d.setGammaTable(reinterpret_cast<void *>(0x1000)) == kIOReturnSuccess);
+        assert(d.swapSetColorMatrix(reinterpret_cast<void *>(0x2000), 1, 2) == kIOReturnSuccess);
         // Boot-arg lookup is cached on first call.
         assert(gBootArg.calls == 1);
 
@@ -96,16 +96,7 @@ int main() {
         assert(d.getColorRemapMode(&mode) == kIOReturnSuccess && mode == 3);
     }
 
-    // 2. Explicit legacy-hw-color=0: both answer kIOReturnUnsupported.
-    gBootArg = BootArgMock{true, 0, 0};
-    {
-        Display d;
-        assert(d.swapSetColorMatrix(nullptr, 0, 0) == kIOReturnUnsupported);
-        assert(d.setGammaTable(nullptr) == kIOReturnUnsupported);
-        assert(gBootArg.calls == 1);
-    }
-
-    // 3. Rollback legacy-hw-color=1: restores legacy no-op kIOReturnSuccess.
+    // 2. Explicit legacy-hw-color=1: both answer kIOReturnSuccess.
     gBootArg = BootArgMock{true, 1, 0};
     {
         Display d;
@@ -116,7 +107,7 @@ int main() {
         assert(gBootArg.calls == 1);
     }
 
-    // 4. Any non-zero value enables rollback.
+    // 3. Any non-zero value keeps kIOReturnSuccess.
     gBootArg = BootArgMock{true, 2, 0};
     {
         Display d;
@@ -125,7 +116,18 @@ int main() {
         assert(gBootArg.calls == 1);
     }
 
-    std::puts("PASS: NativeLegacyDisplay setGammaTable/swapSetColorMatrix honor legacy-hw-color default=0 and =1 rollback");
+    // 4. Opt-in legacy-hw-color=0: both answer kIOReturnUnsupported for color-pipeline experiments.
+    gBootArg = BootArgMock{true, 0, 0};
+    {
+        Display d;
+        assert(d.swapSetColorMatrix(nullptr, 0, 0) == kIOReturnUnsupported);
+        assert(d.setGammaTable(nullptr) == kIOReturnUnsupported);
+        assert(d.swapSetColorMatrix(reinterpret_cast<void *>(0x2000), 1, 2) == kIOReturnUnsupported);
+        assert(d.setGammaTable(reinterpret_cast<void *>(0x1000)) == kIOReturnUnsupported);
+        assert(gBootArg.calls == 1);
+    }
+
+    std::puts("PASS: NativeLegacyDisplay setGammaTable/swapSetColorMatrix honor legacy-hw-color default=1 and =0 opt-in");
     return 0;
 }
 '''

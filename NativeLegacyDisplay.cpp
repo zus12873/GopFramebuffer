@@ -2290,16 +2290,17 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}
-    // No gamma or color-matrix hardware: the scanout is the surface as given. By default (legacy-hw-color=0),
-    // answer kIOReturnUnsupported (matching the family's base get_gamma_table / set_gamma_table / swap_set_color_matrix)
-    // so CoreDisplay and WindowServer fall back to GPU shader Night Shift / ColorSync transforms instead of assuming
-    // hardware applied them. Pass legacy-hw-color=1 to restore the legacy virtual-display no-op kIOReturnSuccess.
+    // No gamma or color-matrix hardware: the scanout is the surface as given. By default (legacy-hw-color=1),
+    // accept gamma and color-matrix calls with kIOReturnSuccess (as Apple's virtual-machine display does):
+    // returning kIOReturnUnsupported causes macOS WindowServer to log "IOMFB was not able to set accessibility
+    // matrix." every ~18 ms and spin continuously. Pass legacy-hw-color=0 to answer kIOReturnUnsupported for
+    // color-pipeline experiments.
     int8_t hwColorCached=-1;
     bool legacyHwColorEnabled() {
         int8_t cached=__atomic_load_n(&hwColorCached,__ATOMIC_ACQUIRE);
         if(cached<0) {
             static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="legacy-hw-color";
-            unsigned v=0;PE_parse_boot_argn(kArg,&v,sizeof v);
+            unsigned v=1;PE_parse_boot_argn(kArg,&v,sizeof v);
             cached=(v!=0)?1:0;
             __atomic_store_n(&hwColorCached,cached,__ATOMIC_RELEASE);
         }
