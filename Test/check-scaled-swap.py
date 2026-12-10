@@ -152,6 +152,8 @@ static uint32_t native_legacy_panel_off;
 static uint64_t native_legacy_center_half[2];
 static uint64_t native_legacy_early_retires;
 static bool gPanelBlanked = false;
+static void sheng_display_standby_notify(bool) {}
+static void sheng_display_standby_wait_awake(void) {}
 static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
 
 static struct Counters {
