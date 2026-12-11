@@ -60,6 +60,11 @@ extern "C" void native_legacy_retirement_observed(IOService *);
 extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
 // Optional board GPU DCVS demand hint when a direct-scanout swap enters a producer fence wait.
 extern "C" void sheng_gpu_note_display_wait(void) __attribute__((weak_import));
+// T3-1/T3-2 optional board DPU VBlank IRQ & AVR DFPS hooks.
+extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));
+extern "C" void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));
+extern "C" void sheng_disp_dfps_note_activity(void) __attribute__((weak_import));
 // The compositor's swapped surfaces, for a display that fetches them itself: [0] distinct surfaces seen, [1] swaps checked; for the first four, at
 // [2 + 3 * k]: allocation bytes, physical segments, largest segment (KiB). The pages are wired for the count and released.
 extern "C" {volatile uint32_t native_legacy_surfaces[14];}
@@ -698,6 +703,37 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOTimerEventSource *fenceTimer=nullptr;
     IOInterruptEventSource *fenceWakeSource=nullptr;
     bool directOn=false,directBoot=true;
+    IOInterruptEventSource *vblankWakeSource; // no initializer: zero-allocated by IOKit
+    bool gopHwVblank;                         // no initializer: zero-allocated by IOKit
+    static void hwVblankCallback(void *ctx) {
+        auto *d=static_cast<NativeLegacyDisplay *>(ctx);
+        if(d && d->vblankWakeSource)d->vblankWakeSource->interruptOccurred(nullptr,nullptr,0);
+    }
+    static void hwVblankFired(OSObject *owner,IOInterruptEventSource *,int) {
+        static_cast<NativeLegacyDisplay *>(owner)->hwVblankTick();
+    }
+    void hwVblankTick() {
+        const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
+        const uint64_t now=hwTs?hwTs:mach_absolute_time();
+        if(gopVsyncPll)vsyncPllAnchor=now;
+        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
+        if(vsyncArmed && vsyncWanted() && vsyncTimer) {
+            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
+            native_legacy_vsync_observed(1,vsyncHz);
+            vsyncNext=now+vsyncInterval;
+            // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
+            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
+            vsyncTimer->wakeAtTime(now+wd);
+            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
+        } else if(vsyncArmed && !vsyncWanted()) {
+            vsyncArmed=false;
+            if(vsyncTimer)vsyncTimer->cancelTimeout();
+            native_legacy_vsync_observed(2,vsyncHz);
+        }
+        if(!vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
+            sheng_dpu_vblank_arm(false);
+        }
+    }
     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
     static void fenceWakeCallback(void *ctx) {
         auto *d=static_cast<NativeLegacyDisplay *>(ctx);
@@ -844,11 +880,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         args.bootMap->release();
     }
     void flip(uint32_t iova,uint32_t stride) {
+        if(&sheng_disp_dfps_note_activity)sheng_disp_dfps_note_activity();
         shownStride=stride;
         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
         __asm__ volatile("dsb sy" ::: "memory");
         mdp[kCtlFlush/4]=0x3;
         __asm__ volatile("dsb sy" ::: "memory");
+        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
     }
     // The slot that holds this surface, mapping it into a free one (never the one on screen or the one waiting to latch) the first time.
     int directSlot(OSObject *surface,IOMemoryDescriptor *memory) {
@@ -1325,7 +1363,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void armVsync() {
         if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;
         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
-        vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
+        if(gopHwVblank && &sheng_dpu_vblank_arm) {
+            sheng_dpu_vblank_arm(true);
+            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
+            vsyncTimer->wakeAtTime(mach_absolute_time()+wd);
+        } else {
+            vsyncTimer->wakeAtTime(vsyncNext);
+        }
+        native_legacy_vsync_observed(0,vsyncHz);
     }
     static void vsyncFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->vsyncTick();}
     void vsyncTick() {
@@ -1372,12 +1417,28 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
         if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
+        unsigned hwVb=1;PE_parse_boot_argn("gop-hw-vblank",&hwVb,sizeof(hwVb));
+        if(hwVb && &sheng_dpu_vblank_register) {
+            vblankWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::hwVblankFired);
+            if(vblankWakeSource && loop->addEventSource(vblankWakeSource)==kIOReturnSuccess) {
+                vblankWakeSource->enable();
+                if(sheng_dpu_vblank_register(&NativeLegacyDisplay::hwVblankCallback,this)==0) {
+                    gopHwVblank=true;
+                } else {
+                    loop->removeEventSource(vblankWakeSource);
+                    OSSafeReleaseNULL(vblankWakeSource);
+                }
+            } else {
+                OSSafeReleaseNULL(vblankWakeSource);
+            }
+        }
         // A client may already have registered: arm under the gate, like the registration does.
         loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
             static_cast<NativeLegacyDisplay *>(owner)->armVsync();return kIOReturnSuccess;
         },this);
     }
     void stopVsync() {
+        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);
         if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         if(!vsyncTimer)return;
