@@ -45,6 +45,7 @@ kick_host = (
 
 harness = r'''
 #include "NativeLegacyRequest.h"
+#include "NativeDpuLayers.h"
 #include "NativeGOPWire.h"
 #include "NativeSnapshotPin.h"
 #include <cassert>
@@ -221,6 +222,8 @@ struct Display {
     bool primary = true, logicalPM = true, transferred = false, gpuBypass = false, gpuRetired = false;
     bool directOn = true, directBoot = false, gopDirectPipeline = true, phase1 = false;
     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
+    // The second-layer state (NativeDpuLayers.h); mode 1 (one layer) as by default, so these paths behave as before.
+    uint32_t layersMode = 1, layersStats[8] = {};
     uint32_t stagedStride = 0;
     const OriginalLegacySwapRequest *validated[8] = {};
     uint64_t validatedAt[8] = {};
@@ -272,7 +275,9 @@ struct Display {
         ++gC.gpuWroteCalls;
         return gC.gpuReady;
     }
-    void flip(uint32_t, uint32_t) { ++flipCalls; }
+    void flip(uint32_t, uint32_t, uint32_t = 0) { ++flipCalls; }
+    uint32_t programTop(const OriginalLegacySwapRequest *, int) { return 0; }
+    template <class P> bool topFromRequest(const OriginalLegacySwapRequest *, P *, OSObject **, IOMemoryDescriptor **, uint32_t *) { return false; }
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }

@@ -2,6 +2,7 @@
 // ASan+UBSan host tests of NativeDpuLayers.h: finding the firmware's two scanout pipes in CTL0, splitting an unscaled top layer across
 // the two mixers, and the DMA pipe, mixer, CTL and flush writes that stage it above the base layer.
 #include "../NativeDpuLayers.h"
+#include "../NativeLegacyRequest.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -138,6 +139,20 @@ void clear_restores_base() {
     CHECK(flush == ((1u << 17) | (1u << 6) | (1u << 7) | (1u << 11) | (1u << 12)));
 }
 
+// IOMFB's masks: bit n layer n, bit 31 the background; updated without disabled means a surface was set.
+void two_layer_masks() {
+    CHECK(native_legacy_two_layer_state(3, 0, 0));
+    CHECK(native_legacy_two_layer_state(0x80000003u, 0x80000000u, 0xff000000u));
+    CHECK(!native_legacy_two_layer_state(1, 0, 0));              // one layer
+    CHECK(!native_legacy_two_layer_state(3, 2, 0));              // layer 1 disabled
+    CHECK(!native_legacy_two_layer_state(7, 0, 0));              // three layers
+    CHECK(native_legacy_two_layer_state(0xbu, 0x8u, 0));         // layer 3 disabled is fine
+    CHECK(!native_legacy_two_layer_state(3, 0, 0x00ff0000u));    // a colored background needs composition
+    CHECK(!native_legacy_two_layer_state(0x13u, 0, 0));          // unknown bits
+    CHECK(native_legacy_layer1_untouched(1, 0) && !native_legacy_layer1_untouched(3, 0) && !native_legacy_layer1_untouched(3, 2));
+    CHECK(native_legacy_single_layer_state(3, 2, 0));            // layer 1 taken off: a single layer again
+}
+
 void dma_init_clones_vig0() {
     CHECK(NATIVE_DPU_CLONE_COUNT == 8 && NATIVE_DPU_ZERO_COUNT == 6);
     bool fetch = false, clk = false;
@@ -158,6 +173,7 @@ int main() {
     only_left_mixer();
     writes_and_flush_mask_bits();
     clear_restores_base();
+    two_layer_masks();
     dma_init_clones_vig0();
     std::printf("dpu layers host: %u checks PASS\n", checks);
     return 0;

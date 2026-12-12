@@ -16,3 +16,33 @@ with tempfile.TemporaryDirectory() as tmp:
     if result.returncode != 0:
         raise SystemExit('FAIL: dpu layers host tests')
     print(result.stdout.strip())
+
+
+def fail(message):
+    raise SystemExit(f'FAIL: {message}')
+
+
+src = (ROOT / 'NativeLegacyDisplay.cpp').read_text()
+for marker in ('#include "NativeDpuLayers.h"', 'extern "C" int native_legacy_layers_control', 'extern "C" int native_legacy_layers_stats',
+               'native_legacy_two_layer_state', 'native_dpu_discover', 'native_dpu_top_writes', 'native_dpu_top_clear_writes',
+               'publishLayers(1)', 'native_dpu_layers_published'):
+    if marker not in src:
+        fail(f'NativeLegacyDisplay.cpp missing {marker!r}')
+# The default stays one layer and nothing on the DMA pipes.
+if 'uint32_t layersMode=1' not in src:
+    fail('the second layer must default off (layersMode=1)')
+# Every flip that can follow a two-layer one programs or clears the top layer first, in the same CTL flush.
+for call in ('programTop(request,slot);\n                flip(directSlots[slot].iova,uint32_t(sourceStride),topFlush);',
+             'programTop(nullptr,slot);\n        flip(directSlots[slot].iova,stride,topOff);',
+             'programTop(nullptr,-1);\n        flip(kBootIova,kBootStride,topOff);'):
+    if call not in src:
+        fail(f'a flip without its top-layer step: {call.splitlines()[0]!r}')
+if 'mdp[kCtlFlush/4]=0x3|extraFlush;' not in src:
+    fail('the top layer must latch with the base layer (one CTL flush)')
+# The top layer's slots are never reused while shown or pending, nor the base slot it is mapped next to.
+if 'int(k)==topShownSlot || int(k)==topPendingSlot || int(k)==reservedSlot' not in src:
+    fail('directSlot must keep the top layer slots')
+stage = src[src.index('    void tryStageNext() {'):]
+if stage.index('if(layersMode>=3)return;') > stage.index('if(!gopDirectPipeline'):
+    fail('mode 3 must not stage (no slot left for the top layer)')
+print('dpu layers wiring: PASS')

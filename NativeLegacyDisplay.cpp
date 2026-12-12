@@ -11,6 +11,7 @@
 #include "NativeScanReturn.h"
 #include "NativeSnapshotPin.h"
 #include "NativeTimedPresent.h"
+#include "NativeDpuLayers.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
@@ -601,6 +602,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         lastConfirmedLatchUs=now;lastConfirmedHz=hz;
     }
     int shownSlot=-1,pendingSlot=-1,stagedSlot=-1;
+    // A second scanout layer (NativeDpuLayers.h; kern.unixnu_dpu_layers through native_legacy_layers_control): the mode (1 one layer,
+    // 2 two published and counted, 3 also composed on the DMA pipes), what CTL0 and VIG0 hold, and the top layer's slots, kept out of
+    // reuse like the base layer's. layersStats: [0] mode, [1] swaps with a second layer, [2] its last source w | h << 16, [3] its last
+    // destination x | y << 16, [4] its last format, [5] flips composed with it, [6] second layers shown without it (refused or no slot),
+    // [7] last setup or plan answer.
+    uint32_t layersMode=1,layersStats[8]={};
+    bool dpuSetupTried=false,dpuSetupOk=false,dpuDmaInited=false,topActive=false;
+    NativeDpuSetup dpuSetup={};
+    int topShownSlot=-1,topPendingSlot=-1,reservedSlot=-1;
     uint32_t shownStride=0,stagedStride=0;
     // M4.8 Component A: 3-stage direct-scanout pipeline (Stage 1 shownSlot, Stage 2 pendingSlot/latchRequest,
     // Stage 3 stagedSlot/stagedRequest pre-mapped, pre-fenced, and pre-digested in parallel with Stage 2 latch wait).
@@ -879,12 +889,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         args.source->release();
         args.bootMap->release();
     }
-    void flip(uint32_t iova,uint32_t stride) {
+    void flip(uint32_t iova,uint32_t stride,uint32_t extraFlush=0) {
         if(&sheng_disp_dfps_note_activity)sheng_disp_dfps_note_activity();
         shownStride=stride;
         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
         __asm__ volatile("dsb sy" ::: "memory");
-        mdp[kCtlFlush/4]=0x3;
+        mdp[kCtlFlush/4]=0x3|extraFlush;
         __asm__ volatile("dsb sy" ::: "memory");
         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
     }
@@ -895,6 +905,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){directSlots[k].used=directClock;return int(k);}
         for(unsigned k=0;k<kDirectSlots;++k) {
             if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || snapshotPin.isPinnedSlot(int(k)))continue;
+            if(int(k)==topShownSlot || int(k)==topPendingSlot || int(k)==reservedSlot)continue;
             if(pick<0 || !directSlots[k].surface || (directSlots[pick].surface && directSlots[k].used<directSlots[pick].used))pick=int(k);
         }
         if(pick<0)return -1;
@@ -1109,7 +1120,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         pendingE1=stagedE1;
         clearStaged();
         native_legacy_swap_stage(1);
-        flip(directSlots[slot].iova,stride);directBoot=false;
+        const uint32_t topOff=programTop(nullptr,slot);
+        flip(directSlots[slot].iova,stride,topOff);directBoot=false;
         native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
         if(phase1) {
             Phase1Write update;
@@ -1140,7 +1152,86 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         stagedReady=true;
         if(!latchRequest && !snapshotPin.hasDeferredRetire())flipStagedNow();
     }
+    // CTL0's stages, the active fetch mask and VIG0's format, read once from what the firmware set (NativeDpuLayers.h).
+    bool dpuSetupLoad() {
+        if(dpuSetupTried)return dpuSetupOk;
+        dpuSetupTried=true;
+        if(!mdp)return false;
+        uint32_t layer[6]={},ext[6]={},width=0,height=0;
+        for(unsigned lm=0;lm<6;++lm){layer[lm]=mdp[(NATIVE_DPU_CTL0+native_dpu_ctl_layer_offset(lm))/4];ext[lm]=mdp[(NATIVE_DPU_CTL0+0x40+4*lm)/4];}
+        getDisplayDimensions(&width,&height);
+        const int rc=native_dpu_discover(layer,ext,mdp[(NATIVE_DPU_CTL0+NATIVE_DPU_CTL_FETCH_PIPE_ACTIVE)/4],width,height,&dpuSetup);
+        layersStats[7]=uint32_t(rc);
+        if(rc)return false;
+        dpuSetup.format=mdp[(NATIVE_DPU_VIG0+0x30)/4];
+        dpuSetup.unpack=mdp[(NATIVE_DPU_VIG0+0x34)/4];
+        dpuSetup.opmode=mdp[(NATIVE_DPU_VIG0+0x38)/4];
+        dpuSetupOk=true;
+        return true;
+    }
+    // A request's second layer as the DMA pipes can show it: enabled with an 8-bit BGRA surface, unscaled, inside the panel, its rows
+    // inside the surface's memory. surface and memory are the request's (not retained).
+    bool topFromRequest(const OriginalLegacySwapRequest *request,NativeDpuTopPlan *plan,OSObject **surface,IOMemoryDescriptor **memory,
+                        uint32_t *stride) {
+        auto bytes=reinterpret_cast<const unsigned char *>(request);
+        OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));
+        uint32_t src[4]={},dst[4]={};memcpy(src,bytes+kRequestRect0+16,sizeof(src));memcpy(dst,bytes+kRequestRect1+16,sizeof(dst));
+        OSObject *top=surfaces[1];
+        if(!top || !top->metaCast("IOSurface") || !dpuSetupLoad())return false;
+        IOMemoryDescriptor *mem=native_legacy_surface_descriptor(top);
+        const uint32_t format=native_legacy_surface_format(top),planes=native_legacy_surface_planes(top);
+        const uint64_t surfW=native_legacy_surface_width(top),surfH=native_legacy_surface_height(top),rowBytes=native_legacy_surface_stride(top);
+        if(!nativeBgra(format,planes) || !mem || !mem->metaCast("IOMemoryDescriptor") ||
+           !native_legacy_rect_in_bounds(src,surfW,surfH) || rowBytes>0xffffu ||
+           !native_legacy_surface_bounds_bpp(src[0]+src[2],src[1]+src[3],4,rowBytes,native_legacy_surface_allocation(top),mem->getLength()))
+            return false;
+        const NativeDpuRect s1{src[0],src[1],src[2],src[3]},d1{dst[0],dst[1],dst[2],dst[3]};
+        const int rc=native_dpu_top_plan(&dpuSetup,&s1,&d1,plan);
+        layersStats[7]=uint32_t(rc);
+        if(rc)return false;
+        *surface=top;*memory=mem;*stride=uint32_t(rowBytes);
+        return true;
+    }
+    // The top layer for the flip about to happen (base slot baseSlot already chosen): on the DMA pipes when the mode and the request allow
+    // it, else taken off them if it was on. Returns the CTL_FLUSH bits the flip adds.
+    uint32_t programTop(const OriginalLegacySwapRequest *request,int baseSlot) {
+        if(request && topActive) {
+            uint32_t masks[2]={};memcpy(masks,reinterpret_cast<const unsigned char *>(request)+kRequestMasks,sizeof(masks));
+            if(native_legacy_layer1_untouched(masks[0],masks[1])){topPendingSlot=topShownSlot;return 0;}   // it stays as shown
+        }
+        topPendingSlot=-1;
+        NativeDpuTopPlan plan={};OSObject *surface=nullptr;IOMemoryDescriptor *memory=nullptr;uint32_t stride=0;
+        if(layersMode>=3 && request && topFromRequest(request,&plan,&surface,&memory,&stride)) {
+            reservedSlot=baseSlot;
+            const int slot=directSlot(surface,memory);
+            reservedSlot=-1;
+            if(slot>=0) {
+                if(!dpuDmaInited) {
+                    for(uint32_t h=0;h<2;++h) {
+                        const uint32_t d=NATIVE_DPU_DMA0+0x2000u*h;
+                        for(uint32_t off:native_dpu_dma_clone_offsets)mdp[(d+off)/4]=mdp[(NATIVE_DPU_VIG0+off)/4];
+                        for(uint32_t off:native_dpu_dma_zero_offsets)mdp[(d+off)/4]=0;
+                    }
+                    dpuDmaInited=true;
+                }
+                NativeDpuWrite w[NATIVE_DPU_TOP_WRITES_MAX];uint32_t flush=0;
+                const unsigned n=native_dpu_top_writes(&dpuSetup,&plan,directSlots[slot].iova,stride,w,NATIVE_DPU_TOP_WRITES_MAX,&flush);
+                for(unsigned i=0;i<n;++i)mdp[w[i].offset/4]=w[i].value;
+                topActive=true;topPendingSlot=slot;layersStats[5]=layersStats[5]+1;
+                return flush;
+            }
+            layersStats[6]=layersStats[6]+1;
+        }
+        if(!topActive)return 0;
+        NativeDpuWrite w[3];uint32_t flush=0;
+        const unsigned n=native_dpu_top_clear_writes(&dpuSetup,w,3,&flush);
+        for(unsigned i=0;i<n;++i)mdp[w[i].offset/4]=w[i].value;
+        topActive=false;
+        return flush;
+    }
     void tryStageNext() {
+        // Mode 3 runs one flip at a time: a staged base slot would leave no room for the top layer's slots.
+        if(layersMode>=3)return;
         if(!gopDirectPipeline || !directOn || !latchRequest || stagedRequest || gpuBypass)return;
         if(!logicalPM || !bootMapping || !primary)return;
         const OriginalLegacySwapRequest *next=firstUntaken();
@@ -1324,6 +1415,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_direct[5]=native_legacy_direct[5]+us;
         const int prevShown=shownSlot;
         shownSlot=pendingSlot;pendingSlot=-1;
+        topShownSlot=topPendingSlot;topPendingSlot=-1;
         stat(10);note(5,shownSlot,latchRequest);
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
         const uint64_t confirmedTime=pending?0:latchNow;
@@ -1352,7 +1444,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
-        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
+        const uint32_t topOff=programTop(nullptr,-1);
+        flip(kBootIova,kBootStride,topOff);directBoot=true;shownSlot=-1;topShownSlot=-1;
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
     bool vsyncWanted() const {
@@ -1467,7 +1560,7 @@ public:
             d->disarmFenceWatch();
             d->directToBoot();
             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
-            d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
+            d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};d->topPendingSlot=-1;
             d->vsyncPllAnchor=0;d->latchCoarseWake=false;
             d->clearStaged();
             for(auto &tk:d->takenSwaps)tk={};
@@ -1518,7 +1611,7 @@ public:
             gPhase1E1Written = 0;
             obsSet(0,3);
         }
-        publishOneLayer();
+        publishLayers(1);
         unsigned pllMode=1;PE_parse_boot_argn("gop-vsync-pll",&pllMode,sizeof(pllMode));
         gopVsyncPll=(pllMode!=0);
         unsigned latch2Stage=1;PE_parse_boot_argn("gop-latch-2stage",&latch2Stage,sizeof(latch2Stage));
@@ -1529,13 +1622,22 @@ public:
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
-    // scaler, which does not exist here (backboardd aborts: "Failed to create IOSurfaceAccelerator"). This display scans out one layer.
-    void publishOneLayer() {
+    // scaler, which does not exist here (backboardd aborts: "Failed to create IOSurfaceAccelerator"). This display scans out one layer,
+    // or two with kern.unixnu_dpu_layers >= 2 (the second on the DMA pipes in mode 3); WindowServer reads it when it starts.
+    void publishLayers(unsigned n) {
         OSDictionary *layers=OSDictionary::withCapacity(1);
-        OSNumber *count=OSNumber::withNumber(1ULL,32);
+        OSNumber *count=OSNumber::withNumber(uint64_t(n),32);
         if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
         OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
     }
+    int layersControl(int set,int value) {
+        if(!set)return int(layersMode);
+        if(!native_dpu_layers_valid(value))return -2;
+        layersMode=uint32_t(value);layersStats[0]=layersMode;
+        publishLayers(unsigned(native_dpu_layers_published(value)));
+        return 0;
+    }
+    void layersCopy(uint32_t out[8]) const {for(unsigned i=0;i<8;++i)out[i]=layersStats[i];}
     bool startDisplay(IOService *provider) {
         if(!IOMobileFramebufferLegacy::start(provider))return false;
         if(!native_legacy_ring) {
@@ -1742,7 +1844,8 @@ public:
                 noteScanTaken(request,directSlots[slot].memory);
                 native_legacy_swap_stage(1);
                 if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
-                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
+                const uint32_t topFlush=programTop(request,slot);
+                flip(directSlots[slot].iova,uint32_t(sourceStride),topFlush);directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 if(phase1) {
                     Phase1Write update;
@@ -1936,7 +2039,7 @@ public:
         if(fenceTimer)fenceTimer->cancelTimeout();
         if(latchTimer)latchTimer->cancelTimeout();
         if(latchRequest && phase1){Phase1Write update;obsInc(4);}
-        latchRequest=nullptr;pendingSlot=-1;pendingE1={};
+        latchRequest=nullptr;pendingSlot=-1;pendingE1={};topPendingSlot=-1;
         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         clearStaged();
         for(auto &tk:takenSwaps)tk={};
@@ -2108,8 +2211,23 @@ public:
         if(enabled==1 && logicalPM && primary && bootMapping && request) {
             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
-            if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
-               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
+            // A second layer (kern.unixnu_dpu_layers >= 2 publishes MaxNumLayers=2): counted; in mode 3 taken when the DMA pipes can show it
+            // over a native full-frame base layer, else refused as before (WindowServer composes it).
+            bool topOk=false;
+            const bool twoLayers=native_legacy_two_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8)) && surfaces[1];
+            if(twoLayers && layersMode>=2) {
+                layersStats[1]=layersStats[1]+1;
+                uint32_t src1[4]={},dst1[4]={};memcpy(src1,bytes+kRequestRect0+16,sizeof(src1));memcpy(dst1,bytes+kRequestRect1+16,sizeof(dst1));
+                layersStats[2]=(src1[2]&0xffffu)|src1[3]<<16;layersStats[3]=(dst1[0]&0xffffu)|dst1[1]<<16;
+                layersStats[4]=surfaces[1]->metaCast("IOSurface")?native_legacy_surface_format(surfaces[1]):0;
+                uint32_t src0[4]={},dst0[4]={};memcpy(src0,bytes+kRequestRect0,sizeof(src0));memcpy(dst0,bytes+kRequestRect1,sizeof(dst0));
+                NativeDpuTopPlan plan={};OSObject *ts=nullptr;IOMemoryDescriptor *tm=nullptr;uint32_t tstride=0;
+                topOk=layersMode>=3 && directOn && width && height && native_legacy_is_full_rect(dst0,width,height) &&
+                      src0[2]==width && src0[3]==height && topFromRequest(request,&plan,&ts,&tm,&tstride);
+                if(!topOk)layersStats[6]=layersStats[6]+1;
+            }
+            if(surface && surface->metaCast("IOSurface") && (!surfaces[1] || topOk) && !surfaces[2] && !surfaces[3] &&
+               (native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8)) || topOk)) {
                 reason=3;
                 uint32_t srcRect[4]={},dstRect[4]={};
                 memcpy(srcRect,bytes+kRequestRect0,sizeof(srcRect));
@@ -2461,4 +2579,15 @@ extern "C" void native_legacy_direct_snapshot(void) {
     IOLockUnlock(lock);
 }
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
+// kern.unixnu_dpu_layers (UniXNU-sheng BootDiagExport.c): 1 one layer, 2 two published and counted, 3 the second on the DMA pipes. A read
+// returns the mode, a set 0; -1 before the display started, -2 a bad value. WindowServer reads MaxNumLayers when it starts.
+extern "C" int native_legacy_layers_control(int set,int value) {
+    NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE);
+    return d?d->layersControl(set,value):-1;
+}
+extern "C" int native_legacy_layers_stats(uint32_t out[8]) {
+    NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE);
+    if(!d)return 0;
+    d->layersCopy(out);return 1;
+}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}

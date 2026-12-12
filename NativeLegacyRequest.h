@@ -16,6 +16,22 @@ static inline int native_legacy_single_layer_state(uint32_t updated,
     return background == 0;
 }
 
+// Layers 0 and 1 both set with surfaces (update bit on, disable bit off) over black, layers 2 and 3 untouched or disabled: a second layer
+// the display may put on its own pipes (kern.unixnu_dpu_layers 3). Background as above.
+static inline int native_legacy_two_layer_state(uint32_t updated,
+    uint32_t disabled, uint32_t background) {
+    const uint32_t known = 0x8000000fU;
+    if (((updated | disabled) & ~known) || (disabled & ~updated) ||
+        (updated & ~disabled & 0xfU) != 3U) return 0;
+    if (updated & 0x80000000U)
+        return (disabled & 0x80000000U) && background == 0xff000000U;
+    return background == 0;
+}
+// Whether a swap leaves layer 1 as it is (neither set nor disabled): a top layer on screen stays.
+static inline int native_legacy_layer1_untouched(uint32_t updated, uint32_t disabled) {
+    return !((updated | disabled) & 2U);
+}
+
 // A swap that disables every updated layer over the black background asks the
 // display to show nothing. It carries no surface; presenting it is a solid fill,
 // not composition. Bit 31 is the background pseudo-layer, as above.
