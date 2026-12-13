@@ -34,6 +34,8 @@ def extract_method(start_marker, end_marker):
 validate_method = extract_method('    bool validateSwap(', '    // The original slot-188 caller')
 stage_method = extract_method('    void tryStageNext() {', '    void armLatchTimer(')
 kick_method = extract_method('    void kickOnce() {', '    // The GPU client reported')
+retire_en_method = extract_method('    bool retirementEnabled(', '    bool retireSwap(')
+finish_method = extract_method('    void finishTransfer(', '#if defined(NATIVE_LEGACY_CANCEL_SWAPS)')
 
 # Strip arm64-only inline asm (cntpct_el0 / dsb sy) for portable host execution.
 kick_host = (
@@ -166,6 +168,9 @@ static struct Counters {
     unsigned directSlotCalls = 0;
     unsigned directToBootCalls = 0;
     unsigned finishCalls = 0;
+    unsigned kickCalls = 0;
+    bool retireOk = true;
+    unsigned cpuPresentArg = 1;
     unsigned transferCalls = 0;
     IOReturn lastTransferStatus = -1;
     uint64_t lastTransferBytes = 0;
@@ -181,6 +186,7 @@ static bool PE_parse_boot_argn(const char *arg, void *out, int len) {
     if (std::strcmp(arg, "offline-legacy-validate") == 0 ||
         std::strcmp(arg, "offline-legacy-transfer") == 0 ||
         std::strcmp(arg, "early-retire") == 0) v = 1;
+    else if (std::strcmp(arg, "offline-legacy-cpu-present") == 0) v = gC.cpuPresentArg;
     else if (std::strcmp(arg, "fb-diff") == 0) v = 0;
     std::memcpy(out, &v, 4);
     return true;
@@ -220,6 +226,7 @@ struct Display {
     IOMemoryMap *bootMapping = nullptr;
     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
     bool primary = true, logicalPM = true, transferred = false, gpuBypass = false, gpuRetired = false;
+    bool timedKickDeferred = false;
     bool directOn = true, directBoot = false, gopDirectPipeline = true, phase1 = false;
     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
     // The second-layer state (NativeDpuLayers.h); mode 1 (one layer) as by default, so these paths behave as before.
@@ -281,12 +288,14 @@ struct Display {
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }
-    bool retireSwap(const OriginalLegacySwapRequest *, bool, uint64_t) { ++retireCalls; return true; }
-    void finishTransfer(const OriginalLegacySwapRequest *r, bool, uint64_t) {
+    bool retireSwap(const OriginalLegacySwapRequest *r, bool force, uint64_t) {
+        ++retireCalls;
+        if (!retirementEnabled(force) || !gC.retireOk) return false;
         ++gC.finishCalls;
         removeValidated(r);
-        transferred = false;
+        return true;
     }
+    void kickSwapQueue() { ++gC.kickCalls; }
 #include "methods.inc"
 };
 
@@ -498,14 +507,83 @@ int main() {
         assert(d.validateSwap(&blankReq) && gC.lastAccepted && gC.lastReason == 5);
     }
 
-    std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce scaled & letterboxed swap verification");
+    /* === 5. layersMode >= 2 rejects detached partial-screen single-layer swaps (e.g. 128x128 cursor) === */
+    {
+        const uint32_t cw = 128, ch = 128;
+        const uint64_t cst = uint64_t(cw) * 4;
+        std::vector<unsigned char> cBuf(size_t(cst * ch), 0x77);
+        IOMemoryDescriptor cMem(cBuf.data(), cBuf.size());
+        FakeSurface cSurf(&cMem, cw, ch, cst, cBuf.size(), 0x42475241U, 0);
+        const uint32_t cSrc[4] = {0, 0, cw, ch}, cDst[4] = {500, 400, cw, ch};
+        auto cursorReq = makeReq(&cSurf, dispW, dispH, cSrc, cDst, 1, 0, 0);
+
+        const uint64_t fst = uint64_t(dispW) * 4;
+        std::vector<unsigned char> fBuf(size_t(fst * dispH), 0x22);
+        IOMemoryDescriptor fMem(fBuf.data(), fBuf.size());
+        FakeSurface fSurf(&fMem, dispW, dispH, fst, fBuf.size(), 0x42475241U, 0);
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        auto fullReq = makeReq(&fSurf, dispW, dispH, full, full, 1, 0, 0);
+
+        for (uint32_t mode : {2u, 3u}) {
+            d.layersMode = mode;
+            gC = {};
+            assert(!d.validateSwap(&cursorReq) && !gC.lastAccepted && gC.lastReason == 3);
+            gC = {};
+            assert(d.validateSwap(&fullReq) && gC.lastAccepted && gC.lastReason == 0);
+            d.removeValidated(&fullReq);
+        }
+        d.layersMode = 1;
+    }
+
+    /* === 6. finishTransfer never wedges transferred=true when retirement is enabled and retireSwap fails === */
+    {
+        const uint32_t z[4] = {0, 0, 0, 0};
+        auto r1 = makeReq(nullptr, dispW, dispH, z, z, 0x8000000fU, 0x8000000fU, 0xff000000U);
+        auto r2 = makeReq(nullptr, dispW, dispH, z, z, 0x8000000fU, 0x8000000fU, 0xff000000U);
+
+        /* Retirement enabled, queue head already moved to r2 -> clears transferred and kicks r2. */
+        gC = {};
+        gC.cpuPresentArg = 1;
+        gC.retireOk = false;
+        d.addValidated(&r1);
+        d.transferred = true;
+        d.timedKickDeferred = true;
+        d.pendingReq = &r2;
+        d.finishTransfer(&r1, false, 100);
+        assert(!d.transferred && !d.timedKickDeferred && !d.isValidated(&r1) && gC.kickCalls == 1);
+
+        /* Retirement enabled, queue head still r1 -> clears transferred without self-recursing kickSwapQueue. */
+        gC = {};
+        gC.cpuPresentArg = 1;
+        gC.retireOk = false;
+        d.addValidated(&r1);
+        d.transferred = true;
+        d.pendingReq = &r1;
+        d.finishTransfer(&r1, false, 100);
+        assert(!d.transferred && !d.isValidated(&r1) && gC.kickCalls == 0);
+
+        /* Retirement explicitly disabled by boot-args (cpuPresentArg=0, force=false) -> preserves bring-up latch. */
+        gC = {};
+        gC.cpuPresentArg = 0;
+        gC.retireOk = false;
+        d.addValidated(&r1);
+        d.transferred = true;
+        d.pendingReq = &r2;
+        d.finishTransfer(&r1, false, 100);
+        assert(d.transferred && gC.kickCalls == 0);
+        d.transferred = false;
+        d.removeValidated(&r1);
+        d.pendingReq = nullptr;
+    }
+
+    std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");
     return 0;
 }
 '''
 
 with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     root = Path(directory)
-    (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, validate_method]))
+    (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, retire_en_method, finish_method, validate_method]))
     (root / 'test.cpp').write_text(harness)
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',

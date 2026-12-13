@@ -45,4 +45,12 @@ if 'int(k)==topShownSlot || int(k)==topPendingSlot || int(k)==reservedSlot' not 
 stage = src[src.index('    void tryStageNext() {'):]
 if stage.index('if(layersMode>=3)return;') > stage.index('if(!gopDirectPipeline'):
     fail('mode 3 must not stage (no slot left for the top layer)')
+# Single-layer non-fullscreen swaps (e.g. detached 128x128 cursor) must be rejected in layersMode >= 2.
+val = src[src.index('    bool validateSwap('):src.index('    // The original slot-188 caller')]
+if 'layersMode<2 || (native_legacy_is_full_rect(srcRect,width,height) && native_legacy_is_full_rect(dstRect,width,height))' not in val:
+    fail('validateSwap must require full-frame Layer 0 when layersMode >= 2')
+# latchTick must not leave transferred=true if retireSwap returns false.
+latch = src[src.index('    void latchTick() {'):src.index('    // Back to the boot loader')]
+if 'if(!retireSwap(request,true,confirmedTime))return;' in latch:
+    fail('latchTick must clear transferred if retireSwap returns false')
 print('dpu layers wiring: PASS')

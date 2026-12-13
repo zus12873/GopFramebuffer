@@ -871,14 +871,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             const auto rel=d->snapshotPin.end();
             if(rel.retireRequest) {
                 const auto *req=static_cast<const OriginalLegacySwapRequest *>(rel.retireRequest);
-                if(d->retireSwap(req,true,rel.retireTime)) {
-                    if(d->stagedRequest) {
-                        if(d->stagedReady)d->flipStagedNow();
-                    } else {
-                        d->transferred=false;
-                        d->timedKickDeferred=false;
-                        d->kickSwapQueue();
-                    }
+                const bool retired=d->retireSwap(req,true,rel.retireTime);
+                if(!retired)d->removeValidated(req);
+                if(d->stagedRequest) {
+                    if(d->stagedReady)d->flipStagedNow();
+                } else {
+                    d->transferred=false;
+                    d->timedKickDeferred=false;
+                    const auto *head=d->pendingSwapRequest();
+                    if(retired || (head && head!=req))d->kickSwapQueue();
                 }
             } else if(rel.rekick && !d->transferred) {
                 d->kickSwapQueue();
@@ -1424,7 +1425,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             const void *wouldReturn=seq?scanReturn.peekRetired(seq):nullptr;
             if(snapshotPin.deferRetireIfNeeded(request,confirmedTime,prevShown,shownSlot,wouldReturn))return;
         }
-        if(!retireSwap(request,true,confirmedTime))return;
+        if(!retireSwap(request,true,confirmedTime)) {
+            removeValidated(request);
+            if(stagedRequest) {
+                if(stagedReady)flipStagedNow();
+                return;
+            }
+            transferred=false;
+            timedKickDeferred=false;
+            const OriginalLegacySwapRequest *head=pendingSwapRequest();
+            if(head && head!=request)kickSwapQueue();
+            return;
+        }
         if(stagedRequest) {
             if(stagedReady) {
                 flipStagedNow();
@@ -1987,11 +1999,15 @@ public:
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
     uint64_t pendingSwapTime;    // no initializer: IOKit objects are zero-allocated
     uint64_t pendingSwapAbsTime; // mach_absolute_time for relbufinfo_notify_dispatch
-    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
+    bool retirementEnabled(bool force) const {
+        if(force)return true;
         unsigned retire=0,cpuPresent=0;
         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
         PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
-        if(!(retire==1 || cpuPresent==1 || force))return false;
+        return retire==1 || cpuPresent==1;
+    }
+    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
+        if(!retirementEnabled(force))return false;
         if(!activateOnlyPendingSwap(request))return false;
         scanReturnRetired(request);
         stat(11);note(6,-1,request);
@@ -2022,7 +2038,15 @@ public:
     void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false,uint64_t confirmedTime=0) {
         // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake
         // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.
-        if(!retireSwap(request,force,confirmedTime))return;
+        if(!retireSwap(request,force,confirmedTime)) {
+            if(!retirementEnabled(force))return;
+            removeValidated(request);
+            transferred=false;
+            timedKickDeferred=false;
+            const OriginalLegacySwapRequest *head=pendingSwapRequest();
+            if(head && head!=request)kickSwapQueue();
+            return;
+        }
         // The unchanged family has retired this generation and released its current reference. Permit the next independently validated
         // single pending frame. Keep the latch set while completion can reenter this method, and whenever retirement remains disabled.
         transferred=false;
@@ -2236,6 +2260,7 @@ public:
                 if(width && height &&
                    native_legacy_rect_in_bounds(srcRect,16384,16384) &&
                    native_legacy_rect_in_bounds(dstRect,width,height) &&
+                   (layersMode<2 || (native_legacy_is_full_rect(srcRect,width,height) && native_legacy_is_full_rect(dstRect,width,height))) &&
                    options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
                     reason=4;
                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
