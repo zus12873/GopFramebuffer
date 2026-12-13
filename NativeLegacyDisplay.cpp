@@ -611,6 +611,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool dpuSetupTried=false,dpuSetupOk=false,dpuDmaInited=false,topActive=false;
     NativeDpuSetup dpuSetup={};
     int topShownSlot=-1,topPendingSlot=-1,reservedSlot=-1;
+    uint32_t pendingFlushMask=0x3u;
     uint32_t shownStride=0,stagedStride=0;
     // M4.8 Component A: 3-stage direct-scanout pipeline (Stage 1 shownSlot, Stage 2 pendingSlot/latchRequest,
     // Stage 3 stagedSlot/stagedRequest pre-mapped, pre-fenced, and pre-digested in parallel with Stage 2 latch wait).
@@ -893,9 +894,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void flip(uint32_t iova,uint32_t stride,uint32_t extraFlush=0) {
         if(&sheng_disp_dfps_note_activity)sheng_disp_dfps_note_activity();
         shownStride=stride;
+        pendingFlushMask=0x3u|extraFlush;
         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
         __asm__ volatile("dsb sy" ::: "memory");
         mdp[kCtlFlush/4]=0x3|extraFlush;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
+    }
+    void flipTopOnly(uint32_t topFlush) {
+        if(&sheng_disp_dfps_note_activity)sheng_disp_dfps_note_activity();
+        pendingFlushMask=topFlush;
+        __asm__ volatile("dsb sy" ::: "memory");
+        mdp[kCtlFlush/4]=topFlush;
         __asm__ volatile("dsb sy" ::: "memory");
         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
     }
@@ -1305,7 +1315,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
         const uint32_t flush=mdp[kCtlFlush/4];
         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
-        const bool pending=(flush&0x3)!=0, late=ns>=50000000ull;
+        const uint32_t watchMask=pendingFlushMask?pendingFlushMask:0x3u;
+        const bool pending=(flush&watchMask)!=0, late=ns>=50000000ull;
         if(pending && !late){armLatchTimer(false);return;}
         if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
             ++latchCoarseOvershoots;
@@ -1572,7 +1583,7 @@ public:
             d->disarmFenceWatch();
             d->directToBoot();
             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
-            d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};d->topPendingSlot=-1;
+            d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};d->topPendingSlot=-1;d->pendingFlushMask=0x3u;
             d->vsyncPllAnchor=0;d->latchCoarseWake=false;
             d->clearStaged();
             for(auto &tk:d->takenSwaps)tk={};
@@ -1758,7 +1769,48 @@ public:
         OSObject *surface=nullptr;
         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
         if(!surface) {
-            // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+            uint32_t masks[3]={};
+            memcpy(masks,reinterpret_cast<const unsigned char *>(request)+kRequestMasks,sizeof(masks));
+            OSObject *surfaces[4]={};
+            memcpy(surfaces,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surfaces));
+            if(surfaces[1] && native_legacy_layer1_only_state(masks[0],masks[1],masks[2])) {
+                if(layersMode>=3 && directOn && !directBoot && shownSlot>=0) {
+                    if(fenceTimer && !latchRequest && !gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
+                    if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+                    noteScanTaken(request,native_display::ScanReturn::kUnchanged);
+                    native_legacy_swap_stage(1);
+                    const uint32_t topFlush=programTop(request,shownSlot);
+                    if(topFlush) {
+                        flipTopOnly(topFlush);
+                        native_legacy_direct[0]=native_legacy_direct[0]+1;
+                        stat(9);note(4,shownSlot,request);noteFlipDelay(request);
+                        pendingSlot=shownSlot;latchRequest=request;transferred=true;
+                        latchStart=mach_absolute_time();armLatchTimer(true);
+                        return;
+                    }
+                }
+                transferred=true;
+                finishTransfer(request,false,mach_absolute_time());
+                return;
+            }
+            if(!surfaces[1] && native_legacy_layer1_disable_only_state(masks[0],masks[1],masks[2])) {
+                if(directOn && !directBoot && topActive && shownSlot>=0) {
+                    if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+                    noteScanTaken(request,native_display::ScanReturn::kUnchanged);
+                    const uint32_t topOff=programTop(nullptr,shownSlot);
+                    if(topOff) {
+                        flipTopOnly(topOff);
+                        stat(9);note(4,shownSlot,request);noteFlipDelay(request);
+                        pendingSlot=shownSlot;latchRequest=request;transferred=true;
+                        latchStart=mach_absolute_time();armLatchTimer(true);
+                        return;
+                    }
+                }
+                transferred=true;
+                finishTransfer(request,false,mach_absolute_time());
+                return;
+            }
+            // Validated blank swap (layer 0 disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
             uint64_t blankLength=(uint64_t)bw*bh*4;
@@ -2235,23 +2287,32 @@ public:
         if(enabled==1 && logicalPM && primary && bootMapping && request) {
             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
-            // A second layer (kern.unixnu_dpu_layers >= 2 publishes MaxNumLayers=2): counted; in mode 3 taken when the DMA pipes can show it
-            // over a native full-frame base layer, else refused as before (WindowServer composes it).
+            // A second layer (kern.unixnu_dpu_layers >= 2 publishes MaxNumLayers=2): counted whether submitted alongside layer 0
+            // (updated=0x3) or alone (updated=0x2, e.g. hardware cursor move); in mode 3 composed on the DMA pipes when it fits.
             bool topOk=false;
-            const bool twoLayers=native_legacy_two_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8)) && surfaces[1];
-            if(twoLayers && layersMode>=2) {
+            const uint32_t m0=word(kRequestMasks),m1=word(kRequestMasks+4),m2=word(kRequestMasks+8);
+            const bool twoLayers=native_legacy_two_layer_state(m0,m1,m2) && surfaces[0] && surfaces[1];
+            const bool layer1Only=native_legacy_layer1_only_state(m0,m1,m2) && !surfaces[0] && surfaces[1] && !surfaces[2] && !surfaces[3];
+            if((twoLayers || layer1Only) && layersMode>=2) {
                 layersStats[1]=layersStats[1]+1;
                 uint32_t src1[4]={},dst1[4]={};memcpy(src1,bytes+kRequestRect0+16,sizeof(src1));memcpy(dst1,bytes+kRequestRect1+16,sizeof(dst1));
                 layersStats[2]=(src1[2]&0xffffu)|src1[3]<<16;layersStats[3]=(dst1[0]&0xffffu)|dst1[1]<<16;
                 layersStats[4]=surfaces[1]->metaCast("IOSurface")?native_legacy_surface_format(surfaces[1]):0;
-                uint32_t src0[4]={},dst0[4]={};memcpy(src0,bytes+kRequestRect0,sizeof(src0));memcpy(dst0,bytes+kRequestRect1,sizeof(dst0));
                 NativeDpuTopPlan plan={};OSObject *ts=nullptr;IOMemoryDescriptor *tm=nullptr;uint32_t tstride=0;
-                topOk=layersMode>=3 && directOn && width && height && native_legacy_is_full_rect(dst0,width,height) &&
-                      src0[2]==width && src0[3]==height && topFromRequest(request,&plan,&ts,&tm,&tstride);
+                if(twoLayers) {
+                    uint32_t src0[4]={},dst0[4]={};memcpy(src0,bytes+kRequestRect0,sizeof(src0));memcpy(dst0,bytes+kRequestRect1,sizeof(dst0));
+                    topOk=layersMode>=3 && directOn && width && height && native_legacy_is_full_rect(dst0,width,height) &&
+                          src0[2]==width && src0[3]==height && topFromRequest(request,&plan,&ts,&tm,&tstride);
+                } else {
+                    bool l1Options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)l1Options=l1Options && word(offset)==0;
+                    topOk=layersMode>=3 && directOn && !directBoot && shownSlot>=0 && width && height && l1Options &&
+                          word(kRequestDims)==width && word(kRequestDims+4)==height && topFromRequest(request,&plan,&ts,&tm,&tstride);
+                }
                 if(!topOk)layersStats[6]=layersStats[6]+1;
+                else if(layer1Only){reason=0;accepted=true;}
             }
-            if(surface && surface->metaCast("IOSurface") && (!surfaces[1] || topOk) && !surfaces[2] && !surfaces[3] &&
-               (native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8)) || topOk)) {
+            if(!accepted && surface && surface->metaCast("IOSurface") && (!surfaces[1] || topOk) && !surfaces[2] && !surfaces[3] &&
+               (native_legacy_single_layer_state(m0,m1,m2) || topOk)) {
                 reason=3;
                 uint32_t srcRect[4]={},dstRect[4]={};
                 memcpy(srcRect,bytes+kRequestRect0,sizeof(srcRect));
@@ -2284,13 +2345,18 @@ public:
             }
         }
         if(!accepted && reason==2 && !surface && enabled==1) {
-            // No surface in any slot and every updated layer disabled over black: present a blank screen.
             OSObject *none[4]={};memcpy(none,bytes+kRequestSurfaces,sizeof(none));
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
             if(!none[0] && !none[1] && !none[2] && !none[3] && width && height && options &&
-               word(kRequestDims)==width && word(kRequestDims+4)==height && native_legacy_blank_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
-                reason=5;accepted=true;
+               word(kRequestDims)==width && word(kRequestDims+4)==height) {
+                if(native_legacy_blank_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
+                    // Layer 0 (or background alone) disabled over black: present a full-screen blank.
+                    reason=5;accepted=true;
+                } else if(layersMode>=2 && native_legacy_layer1_disable_only_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
+                    // Only upper layer(s) disabled (e.g. cursor hidden on touch): keep layer 0 lit and clear DMA top layer if active.
+                    reason=0;accepted=true;
+                }
             }
         }
         if(accepted){

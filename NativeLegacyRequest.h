@@ -32,13 +32,36 @@ static inline int native_legacy_layer1_untouched(uint32_t updated, uint32_t disa
     return !((updated | disabled) & 2U);
 }
 
-// A swap that disables every updated layer over the black background asks the
-// display to show nothing. It carries no surface; presenting it is a solid fill,
-// not composition. Bit 31 is the background pseudo-layer, as above.
+// Layer 1 alone updated with a surface while layer 0 is untouched (layers 2 and 3 untouched or disabled) over black:
+// macOS WindowServer submits hardware-cursor updates this way when MaxNumLayers=2.
+static inline int native_legacy_layer1_only_state(uint32_t updated,
+    uint32_t disabled, uint32_t background) {
+    const uint32_t known = 0x8000000fU;
+    if (((updated | disabled) & ~known) || (disabled & ~updated) ||
+        (updated & 1U) || (updated & ~disabled & 0xfU) != 2U) return 0;
+    if (updated & 0x80000000U)
+        return (disabled & 0x80000000U) && background == 0xff000000U;
+    return background == 0;
+}
+
+// Upper layer(s) disabled while layer 0 is untouched (e.g. hiding the cursor layer on touch): never blanks layer 0.
+static inline int native_legacy_layer1_disable_only_state(uint32_t updated,
+    uint32_t disabled, uint32_t background) {
+    const uint32_t known = 0x8000000fU;
+    if (((updated | disabled) & ~known) || !updated || updated != disabled) return 0;
+    if (!(updated & 0xfU) || (updated & 1U)) return 0;
+    if (updated & 0x80000000U) return background == 0xff000000U;
+    return background == 0;
+}
+
+// A swap that disables layer 0 (and any other updated layers) or the background alone over black asks the
+// display to show nothing. It carries no surface; presenting it is a solid fill, not composition.
+// Disabling only upper layer(s) (bit 0 clear) leaves layer 0 showing and is not a full-screen blank.
 static inline int native_legacy_blank_state(uint32_t updated,
     uint32_t disabled, uint32_t background) {
     const uint32_t known = 0x8000000fU;
     if (((updated | disabled) & ~known) || !updated || updated != disabled) return 0;
+    if ((updated & 0xfU) && !(updated & 1U)) return 0;
     if (updated & 0x80000000U) return background == 0xff000000U;
     return background == 0;
 }

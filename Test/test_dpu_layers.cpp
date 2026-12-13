@@ -151,6 +151,30 @@ void two_layer_masks() {
     CHECK(!native_legacy_two_layer_state(0x13u, 0, 0));          // unknown bits
     CHECK(native_legacy_layer1_untouched(1, 0) && !native_legacy_layer1_untouched(3, 0) && !native_legacy_layer1_untouched(3, 2));
     CHECK(native_legacy_single_layer_state(3, 2, 0));            // layer 1 taken off: a single layer again
+    // Layer-1-only update (cursor move while layer 0 stays untouched)
+    CHECK(native_legacy_layer1_only_state(2, 0, 0));
+    CHECK(native_legacy_layer1_only_state(0x80000002u, 0x80000000u, 0xff000000u));
+    CHECK(native_legacy_layer1_only_state(0xau, 0x8u, 0));       // layer 3 disabled is fine
+    CHECK(!native_legacy_layer1_only_state(3, 0, 0));            // both layers (use two_layer_state)
+    CHECK(!native_legacy_layer1_only_state(3, 1, 0));            // layer 0 disabled!
+    CHECK(!native_legacy_layer1_only_state(1, 0, 0));            // layer 0 only
+    CHECK(!native_legacy_layer1_only_state(2, 2, 0));            // layer 1 disabled
+    CHECK(!native_legacy_layer1_only_state(6, 0, 0));            // layer 2 also enabled
+    CHECK(!native_legacy_layer1_only_state(2, 0, 0x00ff0000u));  // non-black background
+    // Layer-1-only disable (cursor hidden on touch while layer 0 stays untouched): NEVER a full-screen blank!
+    CHECK(!native_legacy_blank_state(2, 2, 0));
+    CHECK(!native_legacy_blank_state(6, 6, 0));
+    CHECK(!native_legacy_blank_state(0x80000002u, 0x80000002u, 0xff000000u));
+    CHECK(native_legacy_blank_state(1, 1, 0));
+    CHECK(native_legacy_blank_state(3, 3, 0));
+    CHECK(native_legacy_blank_state(0x80000000u, 0x80000000u, 0xff000000u));
+    CHECK(native_legacy_layer1_disable_only_state(2, 2, 0));
+    CHECK(native_legacy_layer1_disable_only_state(6, 6, 0));
+    CHECK(native_legacy_layer1_disable_only_state(0x80000002u, 0x80000002u, 0xff000000u));
+    CHECK(!native_legacy_layer1_disable_only_state(1, 1, 0));
+    CHECK(!native_legacy_layer1_disable_only_state(3, 3, 0));
+    CHECK(!native_legacy_layer1_disable_only_state(0x80000000u, 0x80000000u, 0xff000000u));
+    CHECK(!native_legacy_layer1_disable_only_state(2, 0, 0));
 }
 
 void dma_init_clones_vig0() {

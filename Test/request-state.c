@@ -18,10 +18,19 @@ int main(void) {
     assert(!native_legacy_single_layer_state(1,0,0xff000000U));
     assert(!native_legacy_single_layer_state(0x101,0x100,0));
     assert(!native_legacy_single_layer_state(0x80000001U,0x80000000U,0));
-    // Blank swaps: every updated layer disabled over black, nothing enabled.
+    // Blank swaps: disabling layer 0 (or background alone) over black; disabling only upper layers (e.g. layer 1 cursor) is NOT a blank.
     assert(native_legacy_blank_state(0x80000007U,0x80000007U,0xff000000U));
     assert(native_legacy_blank_state(0x80000000U,0x80000000U,0xff000000U));
     assert(native_legacy_blank_state(3,3,0));
+    assert(native_legacy_blank_state(1,1,0));
+    assert(!native_legacy_blank_state(2,2,0));
+    assert(!native_legacy_blank_state(6,6,0));
+    assert(!native_legacy_blank_state(0x80000002U,0x80000002U,0xff000000U));
+    assert(native_legacy_layer1_disable_only_state(2,2,0));
+    assert(!native_legacy_layer1_disable_only_state(1,1,0));
+    assert(!native_legacy_layer1_disable_only_state(3,3,0));
+    assert(native_legacy_layer1_only_state(2,0,0));
+    assert(!native_legacy_layer1_only_state(3,0,0));
     assert(!native_legacy_blank_state(0,0,0));
     assert(!native_legacy_blank_state(0x80000007U,0x80000006U,0xff000000U));
     assert(!native_legacy_blank_state(0x80000007U,0x80000007U,0));

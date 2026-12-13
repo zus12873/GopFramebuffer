@@ -50,6 +50,7 @@ harness = r'''
 #include "NativeDpuLayers.h"
 #include "NativeGOPWire.h"
 #include "NativeSnapshotPin.h"
+#include "NativeScanReturn.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -231,6 +232,8 @@ struct Display {
     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
     // The second-layer state (NativeDpuLayers.h); mode 1 (one layer) as by default, so these paths behave as before.
     uint32_t layersMode = 1, layersStats[8] = {};
+    bool topActive = false, fakeTopOk = false;
+    uint32_t fakeTopFlush = 0;
     uint32_t stagedStride = 0;
     const OriginalLegacySwapRequest *validated[8] = {};
     uint64_t validatedAt[8] = {};
@@ -251,7 +254,7 @@ struct Display {
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
     static inline const char scanBlank = 0;
-    unsigned handoffCalls = 0, flipCalls = 0, retireCalls = 0;
+    unsigned handoffCalls = 0, flipCalls = 0, flipTopCalls = 0, retireCalls = 0;
 
     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
     void handOffConsole() { ++handoffCalls; }
@@ -283,8 +286,13 @@ struct Display {
         return gC.gpuReady;
     }
     void flip(uint32_t, uint32_t, uint32_t = 0) { ++flipCalls; }
-    uint32_t programTop(const OriginalLegacySwapRequest *, int) { return 0; }
-    template <class P> bool topFromRequest(const OriginalLegacySwapRequest *, P *, OSObject **, IOMemoryDescriptor **, uint32_t *) { return false; }
+    void flipTopOnly(uint32_t) { ++flipTopCalls; }
+    uint32_t programTop(const OriginalLegacySwapRequest *r, int) {
+        if (!r) { if (topActive) { topActive = false; return 0x208c0u; } return 0; }
+        if (fakeTopFlush) { topActive = true; return fakeTopFlush; }
+        return 0;
+    }
+    template <class P> bool topFromRequest(const OriginalLegacySwapRequest *, P *, OSObject **, IOMemoryDescriptor **, uint32_t *) { return fakeTopOk; }
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }
@@ -574,6 +582,60 @@ int main() {
         d.transferred = false;
         d.removeValidated(&r1);
         d.pendingReq = nullptr;
+    }
+
+    /* === 7. Layer-1-only cursor update & disable never trigger full-screen blank === */
+    {
+        const uint32_t z[4] = {0, 0, 0, 0};
+        const uint32_t cw = 128, ch = 128;
+        const uint64_t cst = uint64_t(cw) * 4;
+        std::vector<unsigned char> cBuf(size_t(cst * ch), 0x55);
+        IOMemoryDescriptor cMem(cBuf.data(), cBuf.size());
+        FakeSurface cSurf(&cMem, cw, ch, cst, cBuf.size(), 0x42475241U, 0);
+
+        /* Layer-1-only disable (touch hides cursor: updated=2, disabled=2, surfaces=all NULL). */
+        auto l1Off = makeReq(nullptr, dispW, dispH, z, z, 2, 2, 0);
+        d.layersMode = 2; d.directOn = true; d.directBoot = false; d.shownSlot = 0; d.topActive = false;
+        gPanelBlanked = false;
+        gC = {}; gC.cpuPresentArg = 1;
+        assert(d.validateSwap(&l1Off) && gC.lastAccepted && gC.lastReason == 0 && !gPanelBlanked);
+        d.pendingReq = &l1Off; d.transferred = false; d.flipTopCalls = 0;
+        d.kickOnce();
+        assert(gC.directToBootCalls == 0 && gC.finishCalls == 1 && !d.transferred && d.flipTopCalls == 0);
+        assert(!gPanelBlanked);
+
+        /* Mode 3 with topActive=true: disabling Layer 1 clears DMA via flipTopOnly without blanking. */
+        d.layersMode = 3; d.topActive = true; d.flipTopCalls = 0;
+        gC = {}; gC.cpuPresentArg = 1;
+        assert(d.validateSwap(&l1Off) && gC.lastAccepted && gC.lastReason == 0 && !gPanelBlanked);
+        d.pendingReq = &l1Off; d.transferred = false; d.latchRequest = nullptr;
+        d.kickOnce();
+        assert(gC.directToBootCalls == 0 && d.flipTopCalls == 1 && !d.topActive && d.latchRequest == &l1Off && d.pendingSlot == d.shownSlot);
+        d.latchRequest = nullptr; d.transferred = false; d.removeValidated(&l1Off);
+
+        /* Layer-1-only update (cursor move: updated=2, disabled=0, surfaces[0]=NULL, surfaces[1]=128x128). */
+        auto l1Move = makeReq(nullptr, dispW, dispH, z, z, 2, 0, 0, 0, 0, 0, &cSurf);
+        const uint32_t s1[4] = {0, 0, cw, ch}, d1[4] = {600, 300, cw, ch};
+        std::memcpy(l1Move.raw + kRequestRect0 + 16, s1, 16);
+        std::memcpy(l1Move.raw + kRequestRect1 + 16, d1, 16);
+
+        /* Mode 2 counts Layer-1-only cursor swaps and rejects them (without blanking). */
+        d.layersMode = 2; d.fakeTopOk = true; d.fakeTopFlush = 0x208c0u;
+        std::memset(d.layersStats, 0, sizeof(d.layersStats));
+        gC = {};
+        assert(!d.validateSwap(&l1Move) && d.layersStats[1] == 1 && d.layersStats[6] == 1);
+        assert(d.layersStats[2] == (cw | (ch << 16)) && d.layersStats[3] == (600u | (300u << 16)));
+
+        /* Mode 3 accepts Layer-1-only cursor swap and latches via flipTopOnly without touching Layer 0. */
+        d.layersMode = 3; d.flipTopCalls = 0; d.topActive = false;
+        gC = {}; gC.cpuPresentArg = 1; gC.gpuReady = true;
+        assert(d.validateSwap(&l1Move) && gC.lastAccepted && gC.lastReason == 0);
+        assert(d.layersStats[1] == 2 && d.layersStats[6] == 1);
+        d.pendingReq = &l1Move; d.transferred = false; d.latchRequest = nullptr;
+        d.kickOnce();
+        assert(gC.directToBootCalls == 0 && d.flipTopCalls == 1 && d.topActive && d.latchRequest == &l1Move && d.pendingSlot == d.shownSlot);
+        d.latchRequest = nullptr; d.transferred = false; d.removeValidated(&l1Move);
+        d.pendingReq = nullptr; d.layersMode = 1; d.fakeTopOk = false; d.fakeTopFlush = 0; d.topActive = false;
     }
 
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");

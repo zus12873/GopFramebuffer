@@ -24,8 +24,10 @@ def fail(message):
 
 src = (ROOT / 'NativeLegacyDisplay.cpp').read_text()
 for marker in ('#include "NativeDpuLayers.h"', 'extern "C" int native_legacy_layers_control', 'extern "C" int native_legacy_layers_stats',
-               'native_legacy_two_layer_state', 'native_dpu_discover', 'native_dpu_top_writes', 'native_dpu_top_clear_writes',
-               'publishLayers(1)', 'native_dpu_layers_published'):
+               'native_legacy_two_layer_state', 'native_legacy_layer1_only_state', 'native_legacy_layer1_disable_only_state',
+               'native_dpu_discover', 'native_dpu_top_writes', 'native_dpu_top_clear_writes',
+               'publishLayers(1)', 'native_dpu_layers_published', 'flipTopOnly', 'pendingFlushMask',
+               'native_display::ScanReturn::kUnchanged'):
     if marker not in src:
         fail(f'NativeLegacyDisplay.cpp missing {marker!r}')
 # The default stays one layer and nothing on the DMA pipes.
