@@ -740,6 +740,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             vsyncArmed=false;
             if(vsyncTimer)vsyncTimer->cancelTimeout();
             native_legacy_vsync_observed(2,vsyncHz);
+            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
         }
         if(!vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
             sheng_dpu_vblank_arm(false);
@@ -1523,7 +1524,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void vsyncTick() {
         vsyncArmed=false;
         if(!vsyncTimer)return;
-        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
+        if(!vsyncWanted()){
+            native_legacy_vsync_observed(2,vsyncHz);
+            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
+            return;
+        }
         const uint64_t now=mach_absolute_time();
         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
         native_legacy_vsync_observed(1,vsyncHz);
@@ -1835,12 +1840,18 @@ public:
                     const uint32_t topOff=programTop(nullptr,shownSlot);
                     if(topOff) {
                         flipTopOnly(topOff);
+                        native_legacy_direct[0]=native_legacy_direct[0]+1;
                         stat(9);note(4,shownSlot,request);noteFlipDelay(request);
                         pendingSlot=shownSlot;latchRequest=request;transferred=true;
                         latchStart=mach_absolute_time();armLatchTimer(true);
                         return;
                     }
                 }
+                transferred=true;
+                finishTransfer(request,false,mach_absolute_time());
+                return;
+            }
+            if(!surfaces[1] && native_legacy_background_only_state(masks[0],masks[1],masks[2])) {
                 transferred=true;
                 finishTransfer(request,false,mach_absolute_time());
                 return;
@@ -1870,7 +1881,7 @@ public:
             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
             finishTransfer(request,false,mach_absolute_time());
-            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
+            if(gPanelBlanked && !pendingSwapRequest() && &sheng_display_standby_notify)sheng_display_standby_notify(true);
             return;
         }
         if(!surface->metaCast("IOSurface"))return;
@@ -2385,11 +2396,13 @@ public:
             bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
             if(!none[0] && !none[1] && !none[2] && !none[3] && width && height && options &&
                word(kRequestDims)==width && word(kRequestDims+4)==height) {
-                if(native_legacy_blank_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
-                    // Layer 0 (or background alone) disabled over black: present a full-screen blank.
+                const uint32_t bm0=word(kRequestMasks),bm1=word(kRequestMasks+4),bm2=word(kRequestMasks+8);
+                if(native_legacy_blank_state(bm0,bm1,bm2)) {
+                    // Layer 0 explicitly disabled over black: present a full-screen blank.
                     reason=5;accepted=true;
-                } else if(layersMode>=2 && native_legacy_layer1_disable_only_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
-                    // Only upper layer(s) disabled (e.g. cursor hidden on touch): keep layer 0 lit and clear DMA top layer if active.
+                } else if(native_legacy_background_only_state(bm0,bm1,bm2) ||
+                          (layersMode>=2 && native_legacy_layer1_disable_only_state(bm0,bm1,bm2))) {
+                    // Background-only black update or upper-layer-only disable (e.g. cursor hidden on touch): keep layer 0 lit.
                     reason=0;accepted=true;
                 }
             }
@@ -2399,7 +2412,7 @@ public:
             handOffConsole();
 #endif
             if(reason==5){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
-            else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
+            else if(reason==0 && surface){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
         else removeValidated(request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;

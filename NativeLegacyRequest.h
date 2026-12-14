@@ -54,14 +54,21 @@ static inline int native_legacy_layer1_disable_only_state(uint32_t updated,
     return background == 0;
 }
 
-// A swap that disables layer 0 (and any other updated layers) or the background alone over black asks the
+// Background color set to opaque black with no layer bits updated or disabled:
+// leaves any active layer 0 (and layer 1) intact rather than blanking the display.
+static inline int native_legacy_background_only_state(uint32_t updated,
+    uint32_t disabled, uint32_t background) {
+    return updated == 0x80000000U && disabled == 0x80000000U && background == 0xff000000U;
+}
+
+// A swap that explicitly disables layer 0 (bit 0 set in both updated and disabled) over black asks the
 // display to show nothing. It carries no surface; presenting it is a solid fill, not composition.
-// Disabling only upper layer(s) (bit 0 clear) leaves layer 0 showing and is not a full-screen blank.
+// Disabling only upper layer(s) or setting only the black background (bit 0 clear) leaves layer 0 showing.
 static inline int native_legacy_blank_state(uint32_t updated,
     uint32_t disabled, uint32_t background) {
     const uint32_t known = 0x8000000fU;
     if (((updated | disabled) & ~known) || !updated || updated != disabled) return 0;
-    if ((updated & 0xfU) && !(updated & 1U)) return 0;
+    if (!(updated & 1U)) return 0;
     if (updated & 0x80000000U) return background == 0xff000000U;
     return background == 0;
 }

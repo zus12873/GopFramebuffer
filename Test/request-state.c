@@ -18,9 +18,13 @@ int main(void) {
     assert(!native_legacy_single_layer_state(1,0,0xff000000U));
     assert(!native_legacy_single_layer_state(0x101,0x100,0));
     assert(!native_legacy_single_layer_state(0x80000001U,0x80000000U,0));
-    // Blank swaps: disabling layer 0 (or background alone) over black; disabling only upper layers (e.g. layer 1 cursor) is NOT a blank.
+    // Blank swaps: layer 0 explicitly disabled over black; background-only and upper-layer-only disables are NOT blanks.
     assert(native_legacy_blank_state(0x80000007U,0x80000007U,0xff000000U));
-    assert(native_legacy_blank_state(0x80000000U,0x80000000U,0xff000000U));
+    assert(!native_legacy_blank_state(0x80000000U,0x80000000U,0xff000000U));
+    assert(native_legacy_background_only_state(0x80000000U,0x80000000U,0xff000000U));
+    assert(!native_legacy_background_only_state(0x80000000U,0x80000000U,0));
+    assert(!native_legacy_background_only_state(0x80000001U,0x80000001U,0xff000000U));
+    assert(!native_legacy_background_only_state(0,0,0));
     assert(native_legacy_blank_state(3,3,0));
     assert(native_legacy_blank_state(1,1,0));
     assert(!native_legacy_blank_state(2,2,0));
@@ -39,7 +43,7 @@ int main(void) {
     assert(!native_legacy_blank_state(0x100,0x100,0));
     for(uint32_t updated=0;updated<16;updated++)
         for(uint32_t disabled=0;disabled<16;disabled++)
-            assert(!native_legacy_blank_state(updated,disabled,0) || (updated && updated==disabled));
+            assert(native_legacy_blank_state(updated,disabled,0) == ((updated & 1U) && updated==disabled));
     {
         uint32_t frame[24];memset(frame,0xcc,sizeof(frame));
         assert(native_legacy_fill_pixels(frame,64,16,3,4,0xff000000U));

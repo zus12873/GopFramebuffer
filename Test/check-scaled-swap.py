@@ -156,10 +156,6 @@ static uint32_t native_legacy_panel_off;
 static uint64_t native_legacy_center_half[2];
 static uint64_t native_legacy_early_retires;
 static bool gPanelBlanked = false;
-static void sheng_display_standby_notify(bool) {}
-static void sheng_display_standby_wait_awake(void) {}
-static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
-
 static struct Counters {
     unsigned validateCalls = 0, lastReason = 99;
     bool lastAccepted = false;
@@ -170,6 +166,7 @@ static struct Counters {
     unsigned directToBootCalls = 0;
     unsigned finishCalls = 0;
     unsigned kickCalls = 0;
+    unsigned standbyOnCalls = 0, standbyOffCalls = 0;
     bool retireOk = true;
     unsigned cpuPresentArg = 1;
     unsigned transferCalls = 0;
@@ -178,6 +175,9 @@ static struct Counters {
     unsigned gpuWroteCalls = 0;
     bool gpuReady = true;
 } gC;
+static void sheng_display_standby_notify(bool off) { if (off) ++gC.standbyOffCalls; else ++gC.standbyOnCalls; }
+static void sheng_display_standby_wait_awake(void) {}
+static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
 
 static PE_Video gVideo = {};
 static int PE_current_console(PE_Video *v) { *v = gVideo; return 0; }
@@ -262,9 +262,19 @@ struct Display {
         for (auto *e : validated) if (e && e == r) return true;
         return false;
     }
-    void addValidated(const OriginalLegacySwapRequest *r) { validated[0] = r; }
-    void removeValidated(const OriginalLegacySwapRequest *r) { if (validated[0] == r) validated[0] = nullptr; }
-    unsigned validatedCount() const { return validated[0] ? 1u : 0u; }
+    void addValidated(const OriginalLegacySwapRequest *r) {
+        if (isValidated(r)) return;
+        for (unsigned i = 0; i < 8; ++i) if (!validated[i]) { validated[i] = r; return; }
+        validated[0] = r;
+    }
+    void removeValidated(const OriginalLegacySwapRequest *r) {
+        for (unsigned i = 0; i < 8; ++i) if (validated[i] == r) validated[i] = nullptr;
+    }
+    unsigned validatedCount() const {
+        unsigned n = 0;
+        for (auto *e : validated) if (e) ++n;
+        return n;
+    }
     void stat(unsigned i) { ++native_legacy_swapstat[i]; }
     void note(unsigned, int, const OriginalLegacySwapRequest *) {}
     void noteFlipDelay(const OriginalLegacySwapRequest *) {}
@@ -301,6 +311,7 @@ struct Display {
         if (!retirementEnabled(force) || !gC.retireOk) return false;
         ++gC.finishCalls;
         removeValidated(r);
+        if (pendingReq == r) { pendingReq = nextUntaken; nextUntaken = nullptr; }
         return true;
     }
     void kickSwapQueue() { ++gC.kickCalls; }
@@ -636,6 +647,57 @@ int main() {
         assert(gC.directToBootCalls == 0 && d.flipTopCalls == 1 && d.topActive && d.latchRequest == &l1Move && d.pendingSlot == d.shownSlot);
         d.latchRequest = nullptr; d.transferred = false; d.removeValidated(&l1Move);
         d.pendingReq = nullptr; d.layersMode = 1; d.fakeTopOk = false; d.fakeTopFlush = 0; d.topActive = false;
+    }
+
+    /* === 8. Background-only black swap never blanks live display or wakes blanked panel; blank->standby race guard === */
+    {
+        const uint32_t z[4] = {0, 0, 0, 0};
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        const uint64_t fst = uint64_t(dispW) * 4;
+        std::vector<unsigned char> fBuf(size_t(fst * dispH), 0x33);
+        IOMemoryDescriptor fMem(fBuf.data(), fBuf.size());
+        FakeSurface fSurf(&fMem, dispW, dispH, fst, fBuf.size(), 0x42475241U, 0);
+
+        /* Background-only (0x80000000/0x80000000/0xff000000) while desktop is live: no directToBoot, no standby, keeps directBoot=false. */
+        auto bgOnly = makeReq(nullptr, dispW, dispH, z, z, 0x80000000U, 0x80000000U, 0xff000000U);
+        d.layersMode = 3; d.directOn = true; d.directBoot = false; d.shownSlot = 0; d.topActive = true;
+        gPanelBlanked = false; native_legacy_panel_off = 0;
+        gC = {}; gC.cpuPresentArg = 1;
+        assert(d.validateSwap(&bgOnly) && gC.lastAccepted && gC.lastReason == 0 && !gPanelBlanked);
+        d.pendingReq = &bgOnly; d.transferred = false;
+        d.kickOnce();
+        assert(gC.directToBootCalls == 0 && gC.standbyOffCalls == 0 && gC.standbyOnCalls == 0);
+        assert(!d.directBoot && d.shownSlot == 0 && d.topActive && !d.transferred && gC.finishCalls == 1);
+
+        /* Background-only while panel is already blanked must NOT accidentally wake standby. */
+        gPanelBlanked = true; native_legacy_panel_off = 1;
+        gC = {}; gC.cpuPresentArg = 1;
+        assert(d.validateSwap(&bgOnly) && gC.lastAccepted && gC.lastReason == 0);
+        assert(gPanelBlanked && native_legacy_panel_off == 1 && gC.standbyOnCalls == 0);
+        d.removeValidated(&bgOnly);
+
+        /* Real blank followed by a queued Layer-0 frame validated BEFORE the blank runs kickOnce:
+         * kickOnce(blank) must NOT fire a stale sheng_display_standby_notify(true)! */
+        auto realBlank = makeReq(nullptr, dispW, dispH, z, z, 1, 1, 0);
+        auto nextFrame = makeReq(&fSurf, dispW, dispH, full, full, 1, 0, 0);
+        d.layersMode = 3; d.directOn = true; d.directBoot = false; d.shownSlot = 0; d.topActive = false;
+        gPanelBlanked = false; native_legacy_panel_off = 0;
+        gC = {}; gC.cpuPresentArg = 1;
+        assert(d.validateSwap(&realBlank) && gC.lastReason == 5 && gPanelBlanked);
+        assert(d.validateSwap(&nextFrame) && gC.lastReason == 0 && !gPanelBlanked && gC.standbyOnCalls == 1);
+        d.pendingReq = &realBlank; d.transferred = false;
+        d.kickOnce();
+        assert(gC.directToBootCalls == 1 && gC.standbyOffCalls == 0);
+        d.removeValidated(&nextFrame);
+
+        /* Genuine final blank (gPanelBlanked stays true and queue empty after finishTransfer) DOES notify standby(true). */
+        d.directBoot = false; d.shownSlot = 0; gPanelBlanked = false; native_legacy_panel_off = 0;
+        gC = {}; gC.cpuPresentArg = 1;
+        assert(d.validateSwap(&realBlank) && gC.lastReason == 5 && gPanelBlanked);
+        d.pendingReq = &realBlank; d.nextUntaken = nullptr; d.transferred = false;
+        d.kickOnce();
+        assert(gC.directToBootCalls == 1 && gC.standbyOffCalls == 1);
+        d.pendingReq = nullptr; d.layersMode = 1; gPanelBlanked = false; native_legacy_panel_off = 0;
     }
 
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");

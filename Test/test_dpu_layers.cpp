@@ -219,13 +219,17 @@ void two_layer_masks() {
     CHECK(!native_legacy_layer1_only_state(2, 2, 0));            // layer 1 disabled
     CHECK(!native_legacy_layer1_only_state(6, 0, 0));            // layer 2 also enabled
     CHECK(!native_legacy_layer1_only_state(2, 0, 0x00ff0000u));  // non-black background
-    // Layer-1-only disable (cursor hidden on touch while layer 0 stays untouched): NEVER a full-screen blank!
+    // Layer-1-only disable and background-only black updates leave layer 0 intact: NEVER a full-screen blank!
     CHECK(!native_legacy_blank_state(2, 2, 0));
     CHECK(!native_legacy_blank_state(6, 6, 0));
     CHECK(!native_legacy_blank_state(0x80000002u, 0x80000002u, 0xff000000u));
+    CHECK(!native_legacy_blank_state(0x80000000u, 0x80000000u, 0xff000000u));
+    CHECK(native_legacy_background_only_state(0x80000000u, 0x80000000u, 0xff000000u));
+    CHECK(!native_legacy_background_only_state(0x80000001u, 0x80000001u, 0xff000000u));
+    CHECK(!native_legacy_background_only_state(0x80000000u, 0x80000000u, 0));
     CHECK(native_legacy_blank_state(1, 1, 0));
     CHECK(native_legacy_blank_state(3, 3, 0));
-    CHECK(native_legacy_blank_state(0x80000000u, 0x80000000u, 0xff000000u));
+    CHECK(native_legacy_blank_state(0x80000001u, 0x80000001u, 0xff000000u));
     CHECK(native_legacy_layer1_disable_only_state(2, 2, 0));
     CHECK(native_legacy_layer1_disable_only_state(6, 6, 0));
     CHECK(native_legacy_layer1_disable_only_state(0x80000002u, 0x80000002u, 0xff000000u));
