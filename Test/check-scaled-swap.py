@@ -646,6 +646,50 @@ int main() {
         d.kickOnce();
         assert(gC.directToBootCalls == 0 && d.flipTopCalls == 1 && d.topActive && d.latchRequest == &l1Move && d.pendingSlot == d.shownSlot);
         d.latchRequest = nullptr; d.transferred = false; d.removeValidated(&l1Move);
+
+        /* Regression (cd88cg9-safe): IOMobileFramebufferLegacy::swap_apply_fences_gated sets masks[1] |= 2
+         * after validateSwap() when the CPU-drawn cursor surface has no pending fence (2/0/0 -> 2/2/0).
+         * kickOnce() MUST still dispatch via flipTopOnly and MUST NOT fall through to directToBoot() / blank. */
+        d.layersMode = 3; d.flipTopCalls = 0; d.topActive = false; d.directBoot = false; d.shownSlot = 0;
+        gPanelBlanked = false;
+        gC = {}; gC.cpuPresentArg = 1; gC.gpuReady = true;
+        assert(d.validateSwap(&l1Move) && gC.lastAccepted && gC.lastReason == 0);
+        {
+            const uint32_t completedMasks[3] = {2, 2, 0};
+            std::memcpy(l1Move.raw + kRequestMasks, completedMasks, 12);
+        }
+        d.pendingReq = &l1Move; d.transferred = false; d.latchRequest = nullptr;
+        d.kickOnce();
+        assert(gC.directToBootCalls == 0 && !d.directBoot && d.flipTopCalls == 1 && d.topActive &&
+               d.latchRequest == &l1Move && d.pendingSlot == d.shownSlot && !gPanelBlanked);
+        d.latchRequest = nullptr; d.transferred = false; d.removeValidated(&l1Move);
+
+        /* Same with black background bit set (0x80000002/0x80000000/0xff000000 -> 0x80000002/0x80000002/0xff000000). */
+        auto l1MoveBg = makeReq(nullptr, dispW, dispH, z, z, 0x80000002U, 0x80000000U, 0xff000000U, 0, 0, 0, &cSurf);
+        std::memcpy(l1MoveBg.raw + kRequestRect0 + 16, s1, 16);
+        std::memcpy(l1MoveBg.raw + kRequestRect1 + 16, d1, 16);
+        d.flipTopCalls = 0; d.topActive = false;
+        gC = {}; gC.cpuPresentArg = 1; gC.gpuReady = true;
+        assert(d.validateSwap(&l1MoveBg) && gC.lastAccepted && gC.lastReason == 0);
+        {
+            const uint32_t completedMasks[3] = {0x80000002U, 0x80000002U, 0xff000000U};
+            std::memcpy(l1MoveBg.raw + kRequestMasks, completedMasks, 12);
+        }
+        d.pendingReq = &l1MoveBg; d.transferred = false; d.latchRequest = nullptr;
+        d.kickOnce();
+        assert(gC.directToBootCalls == 0 && !d.directBoot && d.flipTopCalls == 1 && d.topActive &&
+               d.latchRequest == &l1MoveBg && d.pendingSlot == d.shownSlot);
+        d.latchRequest = nullptr; d.transferred = false; d.removeValidated(&l1MoveBg);
+
+        /* Layer 2/3-only disable (updated=4, disabled=4) leaves BOTH Layer 0 and active Layer 1 intact. */
+        auto l2Off = makeReq(nullptr, dispW, dispH, z, z, 4, 4, 0);
+        d.flipTopCalls = 0; d.topActive = true;
+        gC = {}; gC.cpuPresentArg = 1;
+        assert(d.validateSwap(&l2Off) && gC.lastAccepted && gC.lastReason == 0 && !gPanelBlanked);
+        d.pendingReq = &l2Off; d.transferred = false;
+        d.kickOnce();
+        assert(gC.directToBootCalls == 0 && d.flipTopCalls == 0 && d.topActive && gC.finishCalls == 1 && !d.transferred);
+
         d.pendingReq = nullptr; d.layersMode = 1; d.fakeTopOk = false; d.fakeTopFlush = 0; d.topActive = false;
     }
 

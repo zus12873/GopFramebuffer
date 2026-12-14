@@ -53,6 +53,15 @@ if stage.index('if(layersMode>=3)return;') > stage.index('if(!gopDirectPipeline'
 val = src[src.index('    bool validateSwap('):src.index('    // The original slot-188 caller')]
 if 'layersMode<2 || (native_legacy_is_full_rect(srcRect,width,height) && native_legacy_is_full_rect(dstRect,width,height))' not in val:
     fail('validateSwap must require full-frame Layer 0 when layersMode >= 2')
+# kickOnce runs after IOMobileFramebufferLegacy::swap_apply_fences_gated mutates masks[1] (completed_mask):
+# it must dispatch layer1Only on surfaces[1] + masks[0] and guard blank with native_legacy_blank_state.
+kick = src[src.index('    void kickOnce() {'):src.index('    // The GPU client reported')]
+if 'native_legacy_layer1_only_state(' in kick:
+    fail('kickOnce must not depend on masks[1] via native_legacy_layer1_only_state after swap_apply_fences_gated')
+if 'if(surfaces[1] && !(masks[0]&1U) && (masks[0]&2U))' not in kick:
+    fail('kickOnce must dispatch layer1Only on surfaces[1] and masks[0]')
+if 'if(surfaces[1] || !native_legacy_blank_state(masks[0],masks[1],masks[2]))' not in kick:
+    fail('kickOnce must explicitly guard the blank fallback with native_legacy_blank_state')
 # latchTick must not leave transferred=true if retireSwap returns false.
 latch = src[src.index('    void latchTick() {'):src.index('    // Back to the boot loader')]
 if 'if(!retireSwap(request,true,confirmedTime))return;' in latch:

@@ -1813,7 +1813,11 @@ public:
             memcpy(masks,reinterpret_cast<const unsigned char *>(request)+kRequestMasks,sizeof(masks));
             OSObject *surfaces[4]={};
             memcpy(surfaces,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surfaces));
-            if(surfaces[1] && native_legacy_layer1_only_state(masks[0],masks[1],masks[2])) {
+            // Between validateSwap() and kickOnce(), IOMobileFramebufferLegacy::swap_apply_fences_gated / swap_signal_gated
+            // sets bit i of masks[1] (the completed/fence-ready mask) as soon as surfaces[i] has no pending fence (e.g. a
+            // CPU-drawn cursor turns masks 2/0/0 into 2/2/0). Dispatch on surfaces[1] and masks[0] (updated mask) here, and
+            // explicitly require native_legacy_blank_state before ever falling into directToBoot() + full-screen black fill.
+            if(surfaces[1] && !(masks[0]&1U) && (masks[0]&2U)) {
                 if(layersMode>=3 && directOn && !directBoot && shownSlot>=0) {
                     if(fenceTimer && !latchRequest && !gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
                     if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
@@ -1833,7 +1837,7 @@ public:
                 finishTransfer(request,false,mach_absolute_time());
                 return;
             }
-            if(!surfaces[1] && native_legacy_layer1_disable_only_state(masks[0],masks[1],masks[2])) {
+            if(!surfaces[1] && !(masks[0]&1U) && (masks[0]&2U)) {
                 if(directOn && !directBoot && topActive && shownSlot>=0) {
                     if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
                     noteScanTaken(request,native_display::ScanReturn::kUnchanged);
@@ -1851,12 +1855,13 @@ public:
                 finishTransfer(request,false,mach_absolute_time());
                 return;
             }
-            if(!surfaces[1] && native_legacy_background_only_state(masks[0],masks[1],masks[2])) {
+            if(surfaces[1] || !native_legacy_blank_state(masks[0],masks[1],masks[2])) {
+                // Background-only black update, layer 2/3 disable, or any non-blank swap: keep Layer 0 and Layer 1 intact.
                 transferred=true;
                 finishTransfer(request,false,mach_absolute_time());
                 return;
             }
-            // Validated blank swap (layer 0 disabled over black): solid-fill the actual GOP.
+            // Validated blank swap (layer 0 explicitly disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
             uint64_t blankLength=(uint64_t)bw*bh*4;
