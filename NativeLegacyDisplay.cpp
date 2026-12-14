@@ -1172,8 +1172,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint32_t layer[6]={},ext[6]={},width=0,height=0;
         for(unsigned lm=0;lm<6;++lm){layer[lm]=mdp[(NATIVE_DPU_CTL0+native_dpu_ctl_layer_offset(lm))/4];ext[lm]=mdp[(NATIVE_DPU_CTL0+0x40+4*lm)/4];}
         getDisplayDimensions(&width,&height);
-        const int rc=native_dpu_discover(layer,ext,mdp[(NATIVE_DPU_CTL0+NATIVE_DPU_CTL_FETCH_PIPE_ACTIVE)/4],width,height,&dpuSetup);
+        const uint32_t fetch=mdp[(NATIVE_DPU_CTL0+NATIVE_DPU_CTL_FETCH_PIPE_ACTIVE)/4];
+        const uint32_t vig1Xy=mdp[(NATIVE_DPU_VIG1+0x10)/4];
+        const int rc=native_dpu_discover(layer,ext,fetch,vig1Xy&0xffffu,width,height,&dpuSetup);
         layersStats[7]=uint32_t(rc);
+        IOLog("NativeLegacyDisplay: dpu setup rc=%d split=%u pair=%u lm=%u,%u st=%u,%u ctl=0x%x/0x%x fetch=0x%x vig1xy=0x%x\n",
+              rc,dpuSetup.sourceSplit,dpuSetup.pairCoords,dpuSetup.lm[0],dpuSetup.lm[1],dpuSetup.stage[0],dpuSetup.stage[1],
+              layer[0],layer[1],fetch,vig1Xy);
         if(rc)return false;
         dpuSetup.format=mdp[(NATIVE_DPU_VIG0+0x30)/4];
         dpuSetup.unpack=mdp[(NATIVE_DPU_VIG0+0x34)/4];

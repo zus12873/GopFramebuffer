@@ -17,11 +17,23 @@ const NativeDpuWrite *find(const NativeDpuWrite *w, unsigned n, uint32_t offset)
     return hit;
 }
 
-// sheng as the firmware leaves it: VIG0 alone in LM0 and VIG1 alone in LM1, both at stage field 2 (DPU_STAGE_0), border out on.
+// Separate-mixer layout: VIG0 alone in LM0 and VIG1 alone in LM1, both at stage field 2 (DPU_STAGE_0), border out on, vig1_out_x=0.
 NativeDpuSetup shengSetup() {
     uint32_t layer[6] = {(1u << 24) | 2u, (1u << 24) | (2u << 3), 0, 0, 0, 0}, ext[6] = {};
     NativeDpuSetup s{};
-    CHECK(native_dpu_discover(layer, ext, 0x00030000u, 3048, 2032, &s) == 0);
+    CHECK(native_dpu_discover(layer, ext, 0x00030000u, 0u, 3048, 2032, &s) == 0);
+    s.format = 0x000236ffu;
+    s.unpack = 0x03020001u;
+    s.opmode = 0;
+    return s;
+}
+
+// Source-split mixer pair layout (SM8550 DPU_MIXER_SOURCESPLIT): LM0 and LM1 both stage VIG0 and VIG1 together, vig1_out_x=1524.
+NativeDpuSetup shengSourceSplitSetup() {
+    const uint32_t l01 = (1u << 24) | 2u | (2u << 3);
+    uint32_t layer[6] = {l01, l01, 0, 0, 0, 0}, ext[6] = {};
+    NativeDpuSetup s{};
+    CHECK(native_dpu_discover(layer, ext, 0x00030000u, 1524u, 3048, 2032, &s) == 0);
     s.format = 0x000236ffu;
     s.unpack = 0x03020001u;
     s.opmode = 0;
@@ -32,21 +44,29 @@ void discover_firmware_pipes() {
     NativeDpuSetup s = shengSetup();
     CHECK(s.lm[0] == 0 && s.lm[1] == 1);
     CHECK(s.stage[0] == 2 && s.stage[1] == 2);
-    CHECK(s.half == 1524);
+    CHECK(s.half == 1524 && !s.sourceSplit && !s.pairCoords);
     CHECK(s.fetchActive == 0x00030000u);
-    // VIG0 and VIG1 in the same mixer (source split) is not what this plans for
+    // Single mixer holding both VIG0 and VIG1 without a paired mixer is rejected
     uint32_t same[6] = {(1u << 24) | 2u | (2u << 3), 0, 0, 0, 0, 0}, ext[6] = {};
-    CHECK(native_dpu_discover(same, ext, 0x00030000u, 3048, 2032, &s) == NATIVE_DPU_NO_SPLIT);
+    CHECK(native_dpu_discover(same, ext, 0x00030000u, 1524u, 3048, 2032, &s) == NATIVE_DPU_NO_SPLIT);
+    // Source-split mixer pair (LM0 and LM1 both holding VIG0 and VIG1) is accepted with shared pair X coordinates
+    NativeDpuSetup sp = shengSourceSplitSetup();
+    CHECK(sp.lm[0] == 0 && sp.lm[1] == 1 && sp.sourceSplit == 1 && sp.pairCoords == 1);
+    CHECK(sp.stage[0] == 2 && sp.stage[1] == 2);
+    // Unexpected vig1_out_x is rejected
+    const uint32_t l01 = (1u << 24) | 2u | (2u << 3);
+    uint32_t pair[6] = {l01, l01, 0, 0, 0, 0};
+    CHECK(native_dpu_discover(pair, ext, 0x00030000u, 999u, 3048, 2032, &s) == NATIVE_DPU_NO_SPLIT);
     // a DMA pipe the firmware already uses is not free
     uint32_t busy[6] = {(1u << 24) | 2u | (3u << 18), (1u << 24) | (2u << 3), 0, 0, 0, 0};
-    CHECK(native_dpu_discover(busy, ext, 0x00030000u, 3048, 2032, &s) == NATIVE_DPU_DMA_BUSY);
+    CHECK(native_dpu_discover(busy, ext, 0x00030000u, 0u, 3048, 2032, &s) == NATIVE_DPU_DMA_BUSY);
     uint32_t fine[6] = {(1u << 24) | 2u, (1u << 24) | (2u << 3), 0, 0, 0, 0};
-    CHECK(native_dpu_discover(fine, ext, 0x00030001u, 3048, 2032, &s) == NATIVE_DPU_DMA_BUSY);   // DMA0 fetching
+    CHECK(native_dpu_discover(fine, ext, 0x00030001u, 0u, 3048, 2032, &s) == NATIVE_DPU_DMA_BUSY);   // DMA0 fetching
     uint32_t none[6] = {1u << 24, 1u << 24, 0, 0, 0, 0};
-    CHECK(native_dpu_discover(none, ext, 0, 3048, 2032, &s) == NATIVE_DPU_NO_BASE);
+    CHECK(native_dpu_discover(none, ext, 0, 0u, 3048, 2032, &s) == NATIVE_DPU_NO_BASE);
     // the right half's mixer may be LM_5, whose CTL_LAYER is at 0x24
     uint32_t lm5[6] = {(1u << 24) | 2u, 0, 0, 0, 0, (1u << 24) | (2u << 3)};
-    CHECK(native_dpu_discover(lm5, ext, 0x00030000u, 3048, 2032, &s) == 0 && s.lm[1] == 5);
+    CHECK(native_dpu_discover(lm5, ext, 0x00030000u, 0u, 3048, 2032, &s) == 0 && s.lm[1] == 5);
     CHECK(native_dpu_ctl_layer_offset(5) == 0x24u && native_dpu_ctl_layer_offset(2) == 0x08u);
     CHECK(native_dpu_lm_flush_bit(5) == (1u << 20) && native_dpu_lm_flush_bit(1) == (1u << 7));
 }
@@ -139,6 +159,44 @@ void clear_restores_base() {
     CHECK(flush == ((1u << 17) | (1u << 6) | (1u << 7) | (1u << 11) | (1u << 12)));
 }
 
+// Source-split pair (SM8550 DPU_MIXER_SOURCESPLIT): both LM0 and LM1 carry the same CTL_LAYER with active DMA0/DMA1,
+// and DMA1's OUT_XY.x uses shared pair coordinates [half, width) rather than [0, half).
+void source_split_pair_writes() {
+    const NativeDpuSetup s = shengSourceSplitSetup();
+    NativeDpuTopPlan p{};
+    NativeDpuWrite w[96];
+    uint32_t flush = 0;
+    // 1. Straddling x = 1524
+    const NativeDpuRect src{0, 0, 128, 128}, mid{1480, 180, 128, 128};
+    CHECK(native_dpu_top_plan(&s, &src, &mid, &p) == 0);
+    CHECK(p.on[0] && p.on[1]);
+    CHECK(p.out[0].x == 1480 && p.out[0].w == 44 && p.out[1].x == 1524 && p.out[1].w == 84);
+    unsigned n = native_dpu_top_writes(&s, &p, 0x12340000u, 512, w, 96, &flush);
+    CHECK(n == NATIVE_DPU_TOP_WRITES_MAX);
+    CHECK(find(w, n, 0x24000 + 0x10)->value == ((180u << 16) | 1480u));
+    CHECK(find(w, n, 0x26000 + 0x10)->value == ((180u << 16) | 1524u));
+    const uint32_t expectBoth = (1u << 24) | 2u | (2u << 3) | (3u << 18) | (3u << 21);
+    CHECK(find(w, n, 0x15000 + 0x00)->value == expectBoth);
+    CHECK(find(w, n, 0x15000 + 0x04)->value == expectBoth);
+    CHECK(find(w, n, 0x15000 + 0xfc)->value == (0x00030000u | 3u));
+    // 2. Right half only (DMA1 alone staged identically into LM0 and LM1; DMA0 stays off)
+    const NativeDpuRect right{2000, 180, 128, 128};
+    CHECK(native_dpu_top_plan(&s, &src, &right, &p) == 0);
+    CHECK(!p.on[0] && p.on[1] && p.out[1].x == 2000 && p.out[1].w == 128);
+    n = native_dpu_top_writes(&s, &p, 0x12340000u, 512, w, 96, &flush);
+    CHECK(n > 0);
+    CHECK(find(w, n, 0x26000 + 0x10)->value == ((180u << 16) | 2000u));
+    const uint32_t expectRight = (1u << 24) | 2u | (2u << 3) | (3u << 21);
+    CHECK(find(w, n, 0x15000 + 0x00)->value == expectRight);
+    CHECK(find(w, n, 0x15000 + 0x04)->value == expectRight);
+    CHECK(find(w, n, 0x15000 + 0xfc)->value == (0x00030000u | 2u));
+    // 3. Clear restores both LMs' original source-split words
+    n = native_dpu_top_clear_writes(&s, w, 16, &flush);
+    CHECK(n == 3);
+    CHECK(find(w, n, 0x15000 + 0x00)->value == ((1u << 24) | 2u | (2u << 3)));
+    CHECK(find(w, n, 0x15000 + 0x04)->value == ((1u << 24) | 2u | (2u << 3)));
+}
+
 // IOMFB's masks: bit n layer n, bit 31 the background; updated without disabled means a surface was set.
 void two_layer_masks() {
     CHECK(native_legacy_two_layer_state(3, 0, 0));
@@ -197,6 +255,7 @@ int main() {
     only_left_mixer();
     writes_and_flush_mask_bits();
     clear_restores_base();
+    source_split_pair_writes();
     two_layer_masks();
     dma_init_clones_vig0();
     std::printf("dpu layers host: %u checks PASS\n", checks);

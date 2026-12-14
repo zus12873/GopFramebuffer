@@ -30,13 +30,15 @@ struct NativeDpuWrite {uint32_t offset, value;};   // offsets in the MDP block (
 #define NATIVE_DPU_LM0 0x44000u          // LM_n at 0x44000 + 0x1000 * n
 #define NATIVE_DPU_DMA0 0x24000u         // DMA0, DMA1 at +0x2000
 #define NATIVE_DPU_VIG0 0x4000u
+#define NATIVE_DPU_VIG1 0x6000u
 
 // CTL_LAYER(lm): LM_0..LM_4 every 4 bytes, LM_5 at 0x24.
 static inline uint32_t native_dpu_ctl_layer_offset(unsigned lm) {return lm == 5 ? 0x24u : 4u * lm;}
 static inline uint32_t native_dpu_lm_flush_bit(unsigned lm) {return lm == 5 ? 1u << 20 : 1u << (6 + lm);}
 
 // What the firmware left: the mixers of the two halves and the stage field of their pipes, the CTL layer words of those mixers, the
-// active fetch pipes, VIG0's format, unpack pattern and op mode, and the panel's size.
+// active fetch pipes, VIG0's format, unpack pattern and op mode, the panel's size, and whether the mixer pair uses source split
+// (both mixers stage VIG0 and VIG1 together) and shared pair X coordinates (VIG1 OUT_XY.x == width / 2).
 struct NativeDpuSetup {
     unsigned lm[2];
     uint32_t stage[2];         // CTL_LAYER field value (DPU_STAGE_n + 1)
@@ -44,38 +46,71 @@ struct NativeDpuSetup {
     uint32_t fetchActive;
     uint32_t width, height, half;
     uint32_t format, unpack, opmode;
+    uint8_t sourceSplit;       // 1 when both mixers stage VIG0+VIG1 together (DPU_MIXER_SOURCESPLIT)
+    uint8_t pairCoords;        // 1 when right half's pipe OUT_XY.x is in [half, width) rather than [0, half)
 };
 
 // ctl_layer[6], ctl_ext[6]: CTL0's CTL_LAYER and CTL_LAYER_EXT of LM_0..LM_5. VIG0 is bits 2:0 of CTL_LAYER, VIG1 bits 5:3, DMA0 20:18,
-// DMA1 23:21 (ctl_blend_config); in fetch_active DMA0 and DMA1 are bits 0 and 1.
-static inline int native_dpu_discover(const uint32_t ctl_layer[6], const uint32_t ctl_ext[6], uint32_t fetch_active, uint32_t width,
-                                      uint32_t height, NativeDpuSetup *s)
+// DMA1 23:21 (ctl_blend_config); in fetch_active DMA0 and DMA1 are bits 0 and 1. vig1_out_x is VIG1's OUT_XY.x (0x6010 & 0xffff):
+// 0 for per-mixer coordinates, width / 2 for shared source-split pair coordinates.
+static inline int native_dpu_discover(const uint32_t ctl_layer[6], const uint32_t ctl_ext[6], uint32_t fetch_active,
+                                      uint32_t vig1_out_x, uint32_t width, uint32_t height, NativeDpuSetup *s)
 {
     int left = -1, right = -1;
+    unsigned both_count = 0, both[2] = {0, 0};
     for (unsigned lm = 0; lm < 6; ++lm) {
-        if (ctl_layer[lm] & (7u << 0)) left = (int)lm;
-        if (ctl_layer[lm] & (7u << 3)) right = (int)lm;
+        const uint32_t l = ctl_layer[lm] & (7u << 0);
+        const uint32_t r = ctl_layer[lm] & (7u << 3);
         if (ctl_layer[lm] & ((7u << 18) | (7u << 21))) return NATIVE_DPU_DMA_BUSY;
         if (ctl_ext[lm] & ((1u << 16) | (1u << 18))) return NATIVE_DPU_DMA_BUSY;   // DMA0/DMA1 stage overflow bits
+        if (l && r) {
+            if (both_count < 2) both[both_count] = lm;
+            ++both_count;
+        } else {
+            if (l) left = (int)lm;
+            if (r) right = (int)lm;
+        }
     }
-    if (left < 0 || right < 0 || !width || !height) return NATIVE_DPU_NO_BASE;
-    if (left == right) return NATIVE_DPU_NO_SPLIT;
+    if (!width || !height || (width & 1u)) return NATIVE_DPU_NO_BASE;
     if (fetch_active & 3u) return NATIVE_DPU_DMA_BUSY;
+    const uint32_t half = width / 2;
+    uint8_t sourceSplit = 0, pairCoords = 0;
+    if (both_count == 2 && left < 0 && right < 0) {
+        // DPU_MIXER_SOURCESPLIT pair (SM8550 UEFI / Linux dpu_crtc): both mixers carry VIG0 and VIG1 together.
+        left = (int)both[0];
+        right = (int)both[1];
+        sourceSplit = 1;
+    } else if (both_count != 0) {
+        return NATIVE_DPU_NO_SPLIT;
+    } else {
+        if (left < 0 || right < 0) return NATIVE_DPU_NO_BASE;
+        if (left == right) return NATIVE_DPU_NO_SPLIT;
+    }
+    if (vig1_out_x == half) pairCoords = 1;
+    else if (vig1_out_x != 0) return NATIVE_DPU_NO_SPLIT;
     s->lm[0] = (unsigned)left;
     s->lm[1] = (unsigned)right;
     s->stage[0] = ctl_layer[left] & 7u;
     s->stage[1] = (ctl_layer[right] >> 3) & 7u;
-    if (s->stage[0] >= 7 || s->stage[1] >= 7) return NATIVE_DPU_NO_BASE;   // no room above without the EXT bits
+    if (sourceSplit) {
+        const uint32_t r0 = (ctl_layer[left] >> 3) & 7u;
+        const uint32_t l1 = ctl_layer[right] & 7u;
+        if (s->stage[0] != r0 || s->stage[1] != l1 || s->stage[0] != s->stage[1]) return NATIVE_DPU_NO_SPLIT;
+    }
+    if (s->stage[0] < 1 || s->stage[0] >= 7 || s->stage[1] < 1 || s->stage[1] >= 7) return NATIVE_DPU_NO_BASE;
     s->ctlLayer[0] = ctl_layer[left];
     s->ctlLayer[1] = ctl_layer[right];
     s->fetchActive = fetch_active;
     s->width = width;
     s->height = height;
-    s->half = width / 2;
+    s->half = half;
+    s->sourceSplit = sourceSplit;
+    s->pairCoords = pairCoords;
     return NATIVE_DPU_OK;
 }
 
-// The part of an unscaled top layer each half shows: source and output rectangles, outputs relative to that half's mixer.
+// The part of an unscaled top layer each half shows: source and output rectangles (outputs relative to the mixer pair when
+// pairCoords is set, else relative to that half's mixer).
 struct NativeDpuTopPlan {
     bool on[2];
     NativeDpuRect src[2], out[2];
@@ -92,7 +127,7 @@ static inline int native_dpu_top_plan(const NativeDpuSetup *s, const NativeDpuRe
         p->on[h] = a < b;
         if (!p->on[h]) {p->src[h] = NativeDpuRect{0, 0, 0, 0}; p->out[h] = p->src[h]; continue;}
         p->src[h] = NativeDpuRect{src->x + (a - dst->x), src->y, b - a, src->h};
-        p->out[h] = NativeDpuRect{a - x0, dst->y, b - a, dst->h};
+        p->out[h] = NativeDpuRect{s->pairCoords ? a : (a - x0), dst->y, b - a, dst->h};
     }
     return NATIVE_DPU_OK;
 }
@@ -150,8 +185,16 @@ static inline unsigned native_dpu_top_writes(const NativeDpuSetup *s, const Nati
     }
     uint32_t fetch = s->fetchActive;
     for (unsigned h = 0; h < 2; ++h) {
-        uint32_t layer = s->ctlLayer[h] & ~(7u << (h ? 21 : 18));
-        if (p->on[h]) {layer |= (s->stage[h] + 1) << (h ? 21 : 18); fetch |= 1u << h;}
+        uint32_t layer;
+        if (s->sourceSplit) {
+            layer = s->ctlLayer[h] & ~((7u << 18) | (7u << 21));
+            if (p->on[0]) layer |= (s->stage[0] + 1u) << 18;
+            if (p->on[1]) layer |= (s->stage[1] + 1u) << 21;
+        } else {
+            layer = s->ctlLayer[h] & ~(7u << (h ? 21 : 18));
+            if (p->on[h]) layer |= (s->stage[h] + 1u) << (h ? 21 : 18);
+        }
+        if (p->on[h]) fetch |= 1u << h;
         w[n++] = NativeDpuWrite{NATIVE_DPU_CTL0 + native_dpu_ctl_layer_offset(s->lm[h]), layer};
     }
     w[n++] = NativeDpuWrite{NATIVE_DPU_CTL0 + NATIVE_DPU_CTL_FETCH_PIPE_ACTIVE, fetch};
