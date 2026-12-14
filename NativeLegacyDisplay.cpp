@@ -66,6 +66,7 @@ extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attrib
 extern "C" void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
 extern "C" uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));
 extern "C" void sheng_disp_dfps_note_activity(void) __attribute__((weak_import));
+extern "C" int sheng_default_dpu_layers(void) __attribute__((weak_import));
 // The compositor's swapped surfaces, for a display that fetches them itself: [0] distinct surfaces seen, [1] swaps checked; for the first four, at
 // [2 + 3 * k]: allocation bytes, physical segments, largest segment (KiB). The pages are wired for the count and released.
 extern "C" {volatile uint32_t native_legacy_surfaces[14];}
@@ -1671,6 +1672,10 @@ public:
             obsSet(0,3);
         }
         publishLayers(1);
+        unsigned initLayers=1;
+        if(!PE_parse_boot_argn("dpu-layers",&initLayers,sizeof(initLayers)) && &sheng_default_dpu_layers)
+            initLayers=unsigned(sheng_default_dpu_layers());
+        if(initLayers!=1)layersControl(1,int(initLayers));
         unsigned pllMode=1;PE_parse_boot_argn("gop-vsync-pll",&pllMode,sizeof(pllMode));
         gopVsyncPll=(pllMode!=0);
         unsigned latch2Stage=1;PE_parse_boot_argn("gop-latch-2stage",&latch2Stage,sizeof(latch2Stage));
