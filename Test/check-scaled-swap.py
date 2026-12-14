@@ -31,6 +31,9 @@ def extract_method(start_marker, end_marker):
     e = text.index(end_marker, s)
     return text[s:e].replace(' override', '')
 
+validated_core = extract_method('    static constexpr unsigned kValidatedCap=64;', '    static uint64_t nowUs()')
+validated_count = extract_method('    unsigned validatedCount() const {', '    void stat(')
+add_validated_method = extract_method('    bool addValidated(', '    const OriginalLegacySwapRequest *gpuRequest=nullptr;')
 validate_method = extract_method('    bool validateSwap(', '    // The original slot-188 caller')
 stage_method = extract_method('    void tryStageNext() {', '    void armLatchTimer(')
 kick_method = extract_method('    void kickOnce() {', '    // The GPU client reported')
@@ -56,6 +59,7 @@ harness = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #define NATIVE_LEGACY_MACOS 1
@@ -192,7 +196,9 @@ static bool PE_parse_boot_argn(const char *arg, void *out, int len) {
     std::memcpy(out, &v, 4);
     return true;
 }
-static uint64_t mach_absolute_time() { return 123456; }
+static uint64_t gFakeClockUs = 1000000;
+static uint64_t mach_absolute_time() { return gFakeClockUs * 24; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = (t / 24) * 1000; }
 static void flush_dcache64(addr64_t, unsigned, int phys) { assert(phys == 0); ++gC.flushCalls; }
 static bool native_legacy_prepare_scanout() { return true; }
 static void native_legacy_swap_stage(unsigned) {}
@@ -235,8 +241,6 @@ struct Display {
     bool topActive = false, fakeTopOk = false;
     uint32_t fakeTopFlush = 0;
     uint32_t stagedStride = 0;
-    const OriginalLegacySwapRequest *validated[8] = {};
-    uint64_t validatedAt[8] = {};
     const OriginalLegacySwapRequest *pendingReq = nullptr;
     const OriginalLegacySwapRequest *nextUntaken = nullptr;
     const OriginalLegacySwapRequest *latchRequest = nullptr;
@@ -258,29 +262,11 @@ struct Display {
 
     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
     void handOffConsole() { ++handoffCalls; }
-    bool isValidated(const OriginalLegacySwapRequest *r) const {
-        for (auto *e : validated) if (e && e == r) return true;
-        return false;
-    }
-    void addValidated(const OriginalLegacySwapRequest *r) {
-        if (isValidated(r)) return;
-        for (unsigned i = 0; i < 8; ++i) if (!validated[i]) { validated[i] = r; return; }
-        validated[0] = r;
-    }
-    void removeValidated(const OriginalLegacySwapRequest *r) {
-        for (unsigned i = 0; i < 8; ++i) if (validated[i] == r) validated[i] = nullptr;
-    }
-    unsigned validatedCount() const {
-        unsigned n = 0;
-        for (auto *e : validated) if (e) ++n;
-        return n;
-    }
-    void stat(unsigned i) { ++native_legacy_swapstat[i]; }
+    void stat(unsigned i) { __atomic_fetch_add(&native_legacy_swapstat[i], 1u, __ATOMIC_RELAXED); }
     void note(unsigned, int, const OriginalLegacySwapRequest *) {}
     void noteFlipDelay(const OriginalLegacySwapRequest *) {}
     void obsPath(unsigned) {}
-    uint64_t nowUs() const { return 1; }
-    uint64_t traceId(const OriginalLegacySwapRequest *) const { return 1; }
+    static uint64_t nowUs() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000; }
     static uint32_t halfOfferFormat() { return NGP_RGBA16F_LINEAR; }
     const OriginalLegacySwapRequest *pendingSwapRequest() const { return pendingReq; }
     const OriginalLegacySwapRequest *firstUntaken() const { return nextUntaken; }
@@ -351,6 +337,10 @@ int main() {
     gVideo = PE_Video{0xb8000000ULL, dstStride, dispW, dispH, 32, 1, 0};
 
     Display d;
+    std::memset(d.validated, 0, sizeof(d.validated));
+    std::memset(d.validatedAt, 0, sizeof(d.validatedAt));
+    std::memset(d.validatedAtMach, 0, sizeof(d.validatedAtMach));
+    std::memset(d.traceRequestIds, 0, sizeof(d.traceRequestIds));
     d.bootMapping = &bootMap;
 
     /* === 1. Native 1:1 full-frame Mode 18 (3048x2032 BGRA) fast path === */
@@ -744,6 +734,85 @@ int main() {
         d.pendingReq = nullptr; d.layersMode = 1; gPanelBlanked = false; native_legacy_panel_off = 0;
     }
 
+    /* === 9. >8-deep urgent-cursor burst, 64-cap non-eviction + >10s zombie reclaim, and multithreaded CAS === */
+    {
+        d.clearValidated();
+        d.layersMode = 3; d.directOn = true; d.directBoot = false; d.shownSlot = 0; d.fakeTopOk = true; d.fakeTopFlush = 0x208c0u;
+        const uint32_t cSrc[4] = {0, 0, 128, 128}, cDst[4] = {1426, 722, 128, 128}, z[4] = {0, 0, 0, 0};
+        std::vector<unsigned char> cBuf(128 * 128 * 4, 0xaa);
+        IOMemoryDescriptor cMem(cBuf.data(), cBuf.size());
+        FakeSurface cSurf(&cMem, 128, 128, 512, cBuf.size(), 0x42475241U, 0);
+
+        /* 9a. Live cd88cg12 repro (swapId 11175..11190): 16 concurrent swaps (> old cap 8). */
+        auto makeCursorSwap = [&]() {
+            auto r = makeReq(nullptr, dispW, dispH, z, z, 2, 0, 0, 0, 0, 0, &cSurf);
+            std::memcpy(r.raw + kRequestRect0 + 16, cSrc, 16);
+            std::memcpy(r.raw + kRequestRect1 + 16, cDst, 16);
+            return r;
+        };
+        std::vector<OriginalLegacySwapRequest> burst(16);
+        gFakeClockUs = 1000000;
+        for (unsigned i = 0; i < 16; ++i) {
+            burst[i] = makeCursorSwap();
+            assert(d.validateSwap(&burst[i]) && gC.lastAccepted && gC.lastReason == 0);
+        }
+        assert(d.validatedCount() == 16);
+        assert(d.isValidated(&burst[0]));
+        /* Retire 1..15 first (urgent cursor TAILQ_INSERT_HEAD drain); burst[0] must survive and kick cleanly. */
+        for (unsigned i = 1; i < 16; ++i) d.removeValidated(&burst[i]);
+        assert(d.validatedCount() == 1 && d.isValidated(&burst[0]));
+        const uint32_t noHeadBefore = native_legacy_swapstat[4];
+        d.pendingReq = &burst[0]; d.transferred = false; d.latchRequest = nullptr; d.flipTopCalls = 0;
+        d.kickOnce();
+        assert(native_legacy_swapstat[4] == noHeadBefore && d.flipTopCalls == 1 && d.latchRequest == &burst[0]);
+        d.latchRequest = nullptr; d.transferred = false; d.removeValidated(&burst[0]);
+        assert(d.validatedCount() == 0);
+
+        /* 9b. Fill all 64 live slots: 65th validateSwap is rejected (reason=6) without evicting live slot 0. */
+        std::vector<OriginalLegacySwapRequest> full64(66);
+        gFakeClockUs = 2000000;
+        for (unsigned i = 0; i < 64; ++i) {
+            full64[i] = makeCursorSwap();
+            assert(d.validateSwap(&full64[i]) && gC.lastAccepted);
+        }
+        assert(d.validatedCount() == 64);
+        full64[64] = makeCursorSwap();
+        gC = {};
+        assert(!d.validateSwap(&full64[64]) && !gC.lastAccepted && gC.lastReason == 6);
+        assert(d.isValidated(&full64[0]) && !d.isValidated(&full64[64]));
+
+        /* Advance past >10 s zombie threshold: 65th swap reclaims a stale slot and succeeds. */
+        gFakeClockUs = 13000000;
+        gC = {};
+        assert(d.validateSwap(&full64[64]) && gC.lastAccepted && gC.lastReason == 0);
+        assert(d.isValidated(&full64[64]) && d.validatedCount() == 64);
+        d.clearValidated();
+        assert(d.validatedCount() == 0);
+
+        /* 9c. Multithreaded concurrent addValidated/removeValidated (WindowServer render vs cursor threads). */
+        std::vector<OriginalLegacySwapRequest> pool(64);
+        std::vector<std::thread> workers;
+        for (unsigned t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t]() {
+                for (unsigned round = 0; round < 500; ++round) {
+                    for (unsigned j = 0; j < 16; ++j) {
+                        const auto *r = &pool[t * 16 + j];
+                        assert(d.addValidated(r));
+                        assert(d.isValidated(r));
+                    }
+                    for (unsigned j = 0; j < 16; ++j) {
+                        const auto *r = &pool[t * 16 + j];
+                        assert(d.isValidated(r));
+                        d.removeValidated(r);
+                    }
+                }
+            });
+        }
+        for (auto &w : workers) w.join();
+        assert(d.validatedCount() == 0);
+        d.pendingReq = nullptr; d.layersMode = 1; d.fakeTopOk = false; d.fakeTopFlush = 0;
+    }
+
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");
     return 0;
 }
@@ -751,9 +820,9 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     root = Path(directory)
-    (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, retire_en_method, finish_method, validate_method]))
+    (root / 'methods.inc').write_text('\n'.join([validated_core, validated_count, add_validated_method, stage_method, kick_host, retire_en_method, finish_method, validate_method]))
     (root / 'test.cpp').write_text(harness)
-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     '-I', str(repo),
                     str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)

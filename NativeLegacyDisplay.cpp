@@ -466,26 +466,90 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool transferred=false;
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
     // (int-131: swap 3 was validated during swap 2's GPU copy and one remembered pointer lost swap 2, which then never retired and left
-    // every wait on it busy), so more than one can be pending.
-    const OriginalLegacySwapRequest *validated[8]={};
+    // every wait on it busy), and with two-layer hardware cursors urgent layer-1 swaps jump ahead of queued layer-0 swaps via TAILQ_INSERT_HEAD
+    // while IOMobileFramebufferLegacy::swap_queue invokes validateSwap() outside the IOCommandGate. Keep 64 slots claimed with lock-free CAS
+    // (using a kValidatedBusy sentinel to guard per-slot metadata), never silently evict a live queued swap, and only reclaim >10 s zombies.
+    static constexpr unsigned kValidatedCap=64;
+    static constexpr uint64_t kValidatedStaleUs=10000000ull;
+    static const OriginalLegacySwapRequest *validatedBusy() {return reinterpret_cast<const OriginalLegacySwapRequest *>(uintptr_t(1));}
+    const OriginalLegacySwapRequest *validated[kValidatedCap];   // no initializer: IOKit objects are allocated zeroed (see validatedAt)
     bool isValidated(const OriginalLegacySwapRequest *request) const {
         if(!request)return false;
-        for(auto entry: validated)if(entry==request)return true;
+        for(unsigned i=0;i<kValidatedCap;++i)if(__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE)==request)return true;
         return false;
     }
-    void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}}
-    uint64_t traceRequestIds[8];
+    void removeValidated(const OriginalLegacySwapRequest *request) {
+        if(!request)return;
+        const OriginalLegacySwapRequest *busy=validatedBusy();
+        for(unsigned i=0;i<kValidatedCap;++i) {
+            const OriginalLegacySwapRequest *cur=__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE);
+            if(cur==request && __atomic_compare_exchange_n(&validated[i],&cur,busy,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+                __atomic_store_n(&validatedAt[i],0ull,__ATOMIC_RELAXED);
+                __atomic_store_n(&validatedAtMach[i],0ull,__ATOMIC_RELAXED);
+                __atomic_store_n(&traceRequestIds[i],0ull,__ATOMIC_RELAXED);
+                __atomic_store_n(&validated[i],static_cast<const OriginalLegacySwapRequest *>(nullptr),__ATOMIC_RELEASE);
+            }
+        }
+    }
+    void clearValidated() {
+        const OriginalLegacySwapRequest *busy=validatedBusy();
+        for(unsigned i=0;i<kValidatedCap;++i) {
+            for(;;) {
+                const OriginalLegacySwapRequest *cur=__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE);
+                if(!cur)break;
+                if(cur==busy) {
+#if defined(__aarch64__)
+                    __asm__ volatile("yield" ::: "memory");
+#endif
+                    continue;
+                }
+                if(__atomic_compare_exchange_n(&validated[i],&cur,busy,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+                    __atomic_store_n(&validatedAt[i],0ull,__ATOMIC_RELAXED);
+                    __atomic_store_n(&validatedAtMach[i],0ull,__ATOMIC_RELAXED);
+                    __atomic_store_n(&traceRequestIds[i],0ull,__ATOMIC_RELAXED);
+                    __atomic_store_n(&validated[i],static_cast<const OriginalLegacySwapRequest *>(nullptr),__ATOMIC_RELEASE);
+                    break;
+                }
+            }
+        }
+    }
+    uint64_t traceRequestIds[kValidatedCap];
     uint64_t traceNextRequest=0;
-    uint64_t traceId(const OriginalLegacySwapRequest *r) {for(unsigned i=0;i<8;++i)if(validated[i]==r){if(!traceRequestIds[i])traceRequestIds[i]=++traceNextRequest;return traceRequestIds[i];}return 0;}
-    uint64_t validatedAt[8];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor's call to the original C2 out of the binding check's window
-    uint64_t validatedAtMach[8];   // no initializer: mach_absolute_time() when request was validated
+    uint64_t traceId(const OriginalLegacySwapRequest *r) {
+        if(!r)return 0;
+        for(unsigned i=0;i<kValidatedCap;++i) {
+            if(__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE)==r) {
+                uint64_t id=__atomic_load_n(&traceRequestIds[i],__ATOMIC_RELAXED);
+                if(!id) {
+                    const uint64_t next=__atomic_add_fetch(&traceNextRequest,1ull,__ATOMIC_RELAXED);
+                    uint64_t expected=0;
+                    if(__atomic_compare_exchange_n(&traceRequestIds[i],&expected,next,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED))id=next;
+                    else id=expected;
+                }
+                return id;
+            }
+        }
+        return 0;
+    }
+    uint64_t validatedAt[kValidatedCap];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor's call to the original C2 out of the binding check's window
+    uint64_t validatedAtMach[kValidatedCap];   // no initializer: mach_absolute_time() when request was validated
     uint64_t validatedMachAt(const OriginalLegacySwapRequest *request) const {
-        for(unsigned i=0;i<8;++i)if(validated[i]==request)return validatedAtMach[i];
+        if(!request)return 0;
+        for(unsigned i=0;i<kValidatedCap;++i)
+            if(__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE)==request)return __atomic_load_n(&validatedAtMach[i],__ATOMIC_RELAXED);
         return 0;
     }
     static uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
-    unsigned validatedCount() const {unsigned n=0;for(auto entry: validated)if(entry)++n;return n;}
-    void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}
+    unsigned validatedCount() const {
+        const OriginalLegacySwapRequest *busy=validatedBusy();
+        unsigned n=0;
+        for(unsigned i=0;i<kValidatedCap;++i) {
+            const OriginalLegacySwapRequest *e=__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE);
+            if(e && e!=busy)++n;
+        }
+        return n;
+    }
+    void stat(unsigned index) {__atomic_fetch_add(&native_legacy_swapstat[index],1u,__ATOMIC_RELAXED);}
     void note(unsigned event,int slot,const OriginalLegacySwapRequest *request) {
         if(&native_gpu_trace_enabled && native_gpu_trace_enabled()) {
             OSObject *surface=nullptr;
@@ -510,7 +574,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     // Microseconds since this request was validated, 0 when it is not tracked.
     uint64_t sinceValidated(const OriginalLegacySwapRequest *request) const {
-        for(unsigned i=0;i<8;++i)if(validated[i]==request && validatedAt[i])return nowUs()-validatedAt[i];
+        if(!request)return 0;
+        for(unsigned i=0;i<kValidatedCap;++i) {
+            if(__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE)==request) {
+                const uint64_t ts=__atomic_load_n(&validatedAt[i],__ATOMIC_RELAXED);
+                const uint64_t now=nowUs();
+                return (ts && now>=ts)?(now-ts):0;
+            }
+        }
         return 0;
     }
     void noteFlipDelay(const OriginalLegacySwapRequest *request) {
@@ -530,11 +601,52 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
     }
-    void addValidated(const OriginalLegacySwapRequest *request) {
-        if(isValidated(request))return;
+    bool addValidated(const OriginalLegacySwapRequest *request) {
+        if(!request)return false;
+        const OriginalLegacySwapRequest *busy=validatedBusy();
         const uint64_t us=nowUs(),mt=mach_absolute_time();
-        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;return;}
-        validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;
+        for(unsigned i=0;i<kValidatedCap;++i) {
+            const OriginalLegacySwapRequest *cur=__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE);
+            if(cur==request) {
+                if(__atomic_compare_exchange_n(&validated[i],&cur,busy,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+                    __atomic_store_n(&validatedAt[i],us,__ATOMIC_RELAXED);
+                    __atomic_store_n(&validatedAtMach[i],mt,__ATOMIC_RELAXED);
+                    __atomic_store_n(&traceRequestIds[i],0ull,__ATOMIC_RELAXED);
+                    __atomic_store_n(&validated[i],request,__ATOMIC_RELEASE);
+                }
+                return true;
+            }
+        }
+        for(unsigned i=0;i<kValidatedCap;++i) {
+            const OriginalLegacySwapRequest *expected=nullptr;
+            if(__atomic_compare_exchange_n(&validated[i],&expected,busy,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+                __atomic_store_n(&validatedAt[i],us,__ATOMIC_RELAXED);
+                __atomic_store_n(&validatedAtMach[i],mt,__ATOMIC_RELAXED);
+                __atomic_store_n(&traceRequestIds[i],0ull,__ATOMIC_RELAXED);
+                __atomic_store_n(&validated[i],request,__ATOMIC_RELEASE);
+                return true;
+            }
+        }
+        // Full: only reclaim a stale zombie slot (>10 s old, past twice swap_wait_gated's 5 s cancel timeout).
+        for(unsigned i=0;i<kValidatedCap;++i) {
+            const OriginalLegacySwapRequest *cur=__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE);
+            if(!cur || cur==busy)continue;
+            const uint64_t ts=__atomic_load_n(&validatedAt[i],__ATOMIC_RELAXED);
+            if(!ts || us<=ts || (us-ts)<=kValidatedStaleUs)continue;
+            if(__atomic_compare_exchange_n(&validated[i],&cur,busy,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+                const uint64_t ts2=__atomic_load_n(&validatedAt[i],__ATOMIC_RELAXED);
+                if(ts2 && us>ts2 && (us-ts2)>kValidatedStaleUs) {
+                    __atomic_store_n(&validatedAt[i],us,__ATOMIC_RELAXED);
+                    __atomic_store_n(&validatedAtMach[i],mt,__ATOMIC_RELAXED);
+                    __atomic_store_n(&traceRequestIds[i],0ull,__ATOMIC_RELAXED);
+                    __atomic_store_n(&validated[i],request,__ATOMIC_RELEASE);
+                    return true;
+                }
+                __atomic_store_n(&validated[i],cur,__ATOMIC_RELEASE);
+            }
+        }
+        // Never overwrite a live queued entry: evicting an in-queue request turns into a permanent no_head deadlock.
+        return false;
     }
     const OriginalLegacySwapRequest *gpuRequest=nullptr;
     uint64_t gpuTraceRequest=0;
@@ -609,7 +721,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // destination x | y << 16, [4] its last format, [5] flips composed with it, [6] second layers shown without it (refused or no slot),
     // [7] last setup or plan answer.
     uint32_t layersMode=1,layersStats[8]={};
-    bool dpuSetupTried=false,dpuSetupOk=false,dpuDmaInited=false,topActive=false;
+    uint32_t dpuSetupState;   // no initializer: IOKit zero-allocates (0=uninit, 1=loading, 2=done)
+    bool dpuSetupOk,dpuDmaInited,topActive;   // no initializer: IOKit zero-allocates
     NativeDpuSetup dpuSetup={};
     int topShownSlot=-1,topPendingSlot=-1,reservedSlot=-1;
     uint32_t pendingFlushMask=0x3u;
@@ -827,6 +940,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         latchCoarseWake=false;
         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
         directOn=true;
+        if(layersMode>=2)dpuSetupLoad();
         __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);
     }
     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
@@ -1144,8 +1258,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 obsSet(5,stride);
             }
             obsInc(1);obsSet(8,1);obsInc(26);obsValidatedUs=0;
-            for(unsigned i=0;i<8;++i)
-                if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}
+            for(unsigned i=0;i<kValidatedCap;++i)
+                if(__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE)==request){obsValidatedUs=__atomic_load_n(&validatedAt[i],__ATOMIC_RELAXED);break;}
         }
         stat(9);note(4,slot,request);noteFlipDelay(request);
         shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
@@ -1168,25 +1282,38 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     // CTL0's stages, the active fetch mask and VIG0's format, read once from what the firmware set (NativeDpuLayers.h).
     bool dpuSetupLoad() {
-        if(dpuSetupTried)return dpuSetupOk;
-        dpuSetupTried=true;
-        if(!mdp)return false;
-        uint32_t layer[6]={},ext[6]={},width=0,height=0;
-        for(unsigned lm=0;lm<6;++lm){layer[lm]=mdp[(NATIVE_DPU_CTL0+native_dpu_ctl_layer_offset(lm))/4];ext[lm]=mdp[(NATIVE_DPU_CTL0+0x40+4*lm)/4];}
-        getDisplayDimensions(&width,&height);
-        const uint32_t fetch=mdp[(NATIVE_DPU_CTL0+NATIVE_DPU_CTL_FETCH_PIPE_ACTIVE)/4];
-        const uint32_t vig1Xy=mdp[(NATIVE_DPU_VIG1+0x10)/4];
-        const int rc=native_dpu_discover(layer,ext,fetch,vig1Xy&0xffffu,width,height,&dpuSetup);
-        layersStats[7]=uint32_t(rc);
-        IOLog("NativeLegacyDisplay: dpu setup rc=%d split=%u pair=%u lm=%u,%u st=%u,%u ctl=0x%x/0x%x fetch=0x%x vig1xy=0x%x\n",
-              rc,dpuSetup.sourceSplit,dpuSetup.pairCoords,dpuSetup.lm[0],dpuSetup.lm[1],dpuSetup.stage[0],dpuSetup.stage[1],
-              layer[0],layer[1],fetch,vig1Xy);
-        if(rc)return false;
-        dpuSetup.format=mdp[(NATIVE_DPU_VIG0+0x30)/4];
-        dpuSetup.unpack=mdp[(NATIVE_DPU_VIG0+0x34)/4];
-        dpuSetup.opmode=mdp[(NATIVE_DPU_VIG0+0x38)/4];
-        dpuSetupOk=true;
-        return true;
+        if(__atomic_load_n(&dpuSetupState,__ATOMIC_ACQUIRE)==2u)return dpuSetupOk;
+        uint32_t expected=0u;
+        if(!__atomic_compare_exchange_n(&dpuSetupState,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            while(__atomic_load_n(&dpuSetupState,__ATOMIC_ACQUIRE)==1u) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#endif
+            }
+            return dpuSetupOk;
+        }
+        bool ok=false;
+        if(mdp) {
+            uint32_t layer[6]={},ext[6]={},width=0,height=0;
+            for(unsigned lm=0;lm<6;++lm){layer[lm]=mdp[(NATIVE_DPU_CTL0+native_dpu_ctl_layer_offset(lm))/4];ext[lm]=mdp[(NATIVE_DPU_CTL0+0x40+4*lm)/4];}
+            getDisplayDimensions(&width,&height);
+            const uint32_t fetch=mdp[(NATIVE_DPU_CTL0+NATIVE_DPU_CTL_FETCH_PIPE_ACTIVE)/4];
+            const uint32_t vig1Xy=mdp[(NATIVE_DPU_VIG1+0x10)/4];
+            const int rc=native_dpu_discover(layer,ext,fetch,vig1Xy&0xffffu,width,height,&dpuSetup);
+            layersStats[7]=uint32_t(rc);
+            IOLog("NativeLegacyDisplay: dpu setup rc=%d split=%u pair=%u lm=%u,%u st=%u,%u ctl=0x%x/0x%x fetch=0x%x vig1xy=0x%x\n",
+                  rc,dpuSetup.sourceSplit,dpuSetup.pairCoords,dpuSetup.lm[0],dpuSetup.lm[1],dpuSetup.stage[0],dpuSetup.stage[1],
+                  layer[0],layer[1],fetch,vig1Xy);
+            if(!rc) {
+                dpuSetup.format=mdp[(NATIVE_DPU_VIG0+0x30)/4];
+                dpuSetup.unpack=mdp[(NATIVE_DPU_VIG0+0x34)/4];
+                dpuSetup.opmode=mdp[(NATIVE_DPU_VIG0+0x38)/4];
+                ok=true;
+            }
+        }
+        dpuSetupOk=ok;
+        __atomic_store_n(&dpuSetupState,2u,__ATOMIC_RELEASE);
+        return ok;
     }
     // A request's second layer as the DMA pipes can show it: enabled with an 8-bit BGRA surface, unscaled, inside the panel, its rows
     // inside the surface's memory. surface and memory are the request's (not retained).
@@ -1612,7 +1739,7 @@ public:
     void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
         stopVsync();
-        transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+        transferred=false;clearValidated();
         gpuRequest=nullptr;gpuRetired=false;
         // The timer and cancellation must take ownership of a request on the same work loop.
         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
@@ -1645,7 +1772,7 @@ public:
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
-        directOn=false;gPanelBlanked=false;
+        directOn=false;__atomic_store_n(&gPanelBlanked,false,__ATOMIC_RELEASE);
         if(logicalPM){PMstop();logicalPM=false;}
         primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
     }
@@ -1714,7 +1841,7 @@ public:
             if(memory) {native_legacy_ring=memory;native_legacy_ring_cap=cap;}
         }
         if(primary && bootMapping)announcePoweredByFirmware();
-        gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&gPanelBlanked,false,__ATOMIC_RELEASE);__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-pm",&enabled,sizeof(enabled));
         if(!enabled)return true;
         unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
@@ -1742,7 +1869,7 @@ public:
         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         if(status==kIOReturnSuccess) {
             if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(true);}
-            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}
+            else if(ordinal==1 && !__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE)){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}
         }
         native_legacy_pm_observed(4,status,ordinal);return status;
     }
@@ -1891,7 +2018,7 @@ public:
             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
             finishTransfer(request,false,mach_absolute_time());
-            if(gPanelBlanked && !pendingSwapRequest() && &sheng_display_standby_notify)sheng_display_standby_notify(true);
+            if(__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !pendingSwapRequest() && &sheng_display_standby_notify)sheng_display_standby_notify(true);
             return;
         }
         if(!surface->metaCast("IOSurface"))return;
@@ -1970,8 +2097,8 @@ public:
                 if(phase1) {
                     Phase1Write update;
                     obsInc(1);obsSet(8,1);obsInc(26);obsValidatedUs=0;
-                    for(unsigned i=0;i<8;++i)
-                        if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}
+                    for(unsigned i=0;i<kValidatedCap;++i)
+                        if(__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE)==request){obsValidatedUs=__atomic_load_n(&validatedAt[i],__ATOMIC_RELAXED);break;}
                 }
                 stat(9);note(4,slot,request);noteFlipDelay(request);
                 shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
@@ -2178,7 +2305,7 @@ public:
         scanReturn.reset();
         snapshotPin.cancelPendingWork();
         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
-        for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+        clearValidated();
         gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is
@@ -2417,13 +2544,18 @@ public:
                 }
             }
         }
+        if(accepted && !addValidated(request)){accepted=false;reason=6;}
         if(accepted){
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
             handOffConsole();
 #endif
-            if(reason==5){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
-            else if(reason==0 && surface){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
-            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+            if(reason==5){__atomic_store_n(&gPanelBlanked,true,__ATOMIC_RELEASE);__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
+            else if(reason==0 && surface){const bool wasBlanked=__atomic_exchange_n(&gPanelBlanked,false,__ATOMIC_ACQ_REL);__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
+            stat(0);note(1,-1,request);
+            const uint32_t depth=uint32_t(validatedCount());
+            uint32_t prevMax=__atomic_load_n(&native_legacy_swapstat[15],__ATOMIC_RELAXED);
+            while(depth>prevMax && !__atomic_compare_exchange_n(&native_legacy_swapstat[15],&prevMax,depth,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)){}
+        }
         else removeValidated(request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
     }

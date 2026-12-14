@@ -29,7 +29,7 @@ for marker in ('#include "NativeDpuLayers.h"', 'extern "C" int native_legacy_lay
                'native_dpu_discover', 'native_dpu_top_writes', 'native_dpu_top_clear_writes',
                'publishLayers(1)', 'native_dpu_layers_published', 'flipTopOnly', 'pendingFlushMask',
                'native_display::ScanReturn::kUnchanged',
-               'if(gPanelBlanked && !pendingSwapRequest() && &sheng_display_standby_notify)sheng_display_standby_notify(true);'):
+               'if(__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !pendingSwapRequest() && &sheng_display_standby_notify)sheng_display_standby_notify(true);'):
     if marker not in src:
         fail(f'NativeLegacyDisplay.cpp missing {marker!r}')
 # The default stays one layer and nothing on the DMA pipes.
@@ -77,4 +77,13 @@ if 'cleanTopCache(directSlots[slot],memory->getLength());' not in src:
     fail('programTop must clean CPU cache lines before DMA0/DMA1 scanout')
 if 'dc cvac, %0' not in src or 'OSSafeReleaseNULL(slot.topMap);' not in src:
     fail('cleanTopCache must issue dc cvac and release topMap on slot eviction')
+# validated[] must hold >=64 slots, claim entries with lock-free CAS (validateSwap runs outside IOCommandGate),
+# and refuse new swaps when full rather than silently overwriting validated[0] into a permanent no_head deadlock.
+for marker in ('static constexpr unsigned kValidatedCap=64;',
+               '__atomic_compare_exchange_n(&validated[i],&expected,busy',
+               'if(accepted && !addValidated(request)){accepted=false;reason=6;}'):
+    if marker not in src:
+        fail(f'NativeLegacyDisplay.cpp missing validated-table guard {marker!r}')
+if 'validated[0]=request;' in src:
+    fail('addValidated must never silently overwrite validated[0]')
 print('dpu layers wiring: PASS')
