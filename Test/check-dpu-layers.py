@@ -55,4 +55,15 @@ if 'layersMode<2 || (native_legacy_is_full_rect(srcRect,width,height) && native_
 latch = src[src.index('    void latchTick() {'):src.index('    // Back to the boot loader')]
 if 'if(!retireSwap(request,true,confirmedTime))return;' in latch:
     fail('latchTick must clear transferred if retireSwap returns false')
+# publishLayers must advertise CursorPlane=1 when n>=2 (and remove it for n<2) so QuartzCore's IsVirtualDevice
+# path places hardware cursors on layer 1 instead of defaulting cursor_layer to 0.
+pub = src[src.index('    void publishLayers('):src.index('    int layersControl(')]
+for marker in ('if(n>=2)setProperty("CursorPlane",1ULL,32);', 'else removeProperty("CursorPlane");'):
+    if marker not in pub:
+        fail(f'publishLayers missing {marker!r}')
+# CPU-drawn top layers (cursors) must be explicitly cleaned to PoC before DMA0/DMA1 scanout, and topMap released on eviction.
+if 'cleanTopCache(directSlots[slot],memory->getLength());' not in src:
+    fail('programTop must clean CPU cache lines before DMA0/DMA1 scanout')
+if 'dc cvac, %0' not in src or 'OSSafeReleaseNULL(slot.topMap);' not in src:
+    fail('cleanTopCache must issue dc cvac and release topMap on slot eviction')
 print('dpu layers wiring: PASS')

@@ -561,7 +561,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
-    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
+    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;IOMemoryMap *topMap;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
     static constexpr unsigned kDirectSlots=4;
     DirectSlot directSlots[kDirectSlots]={};
     IOMemoryMap *mdpMap=nullptr;
@@ -922,6 +922,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(pick<0)return -1;
         DirectSlot &slot=directSlots[pick];
         if(slot.surface) {
+            OSSafeReleaseNULL(slot.topMap);
             slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
             native_legacy_direct[6]=native_legacy_direct[6]+1;
         }
@@ -940,7 +941,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t firstPa=count?directPages[0]:0;
         const uint64_t midPa=count?directPages[count/2]:0;
         const uint64_t lastPa=count?directPages[count-1]:0;
-        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa};
+        slot={surface,memory,nullptr,iova,directClock,firstPa,midPa,lastPa};
         native_legacy_direct[1]=native_legacy_direct[1]+1;
         return pick;
     }
@@ -1203,6 +1204,30 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         *surface=top;*memory=mem;*stride=uint32_t(rowBytes);
         return true;
     }
+    // The DPU's SMMU maps scanout slots non-coherently, and XNU's clean_dcache64 compiles to a barrier only under
+    // __ARM_COHERENT_IO__. Clean CPU-drawn top layers (e.g. WindowServer's 128x128/256x256 cursor surfaces) to PoC
+    // through a cached kernel mapping before DMA0/DMA1 scanout; larger GPU-rendered surfaces stay on NativeAdreno's path.
+    static void cleanTopCache(DirectSlot &slot,uint64_t bytes) {
+        if(!slot.memory || !bytes || bytes>1024ull*1024)return;
+        if(!slot.topMap)slot.topMap=slot.memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+        if(!slot.topMap)return;
+        const uintptr_t base=static_cast<uintptr_t>(slot.topMap->getVirtualAddress());
+        const uint64_t len=slot.topMap->getLength();
+        if(!base || !len)return;
+        const uint64_t count=bytes<len?bytes:len;
+#if defined(__aarch64__)
+        uint64_t ctr=0;
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        const uintptr_t step=static_cast<uintptr_t>(4u)<<((ctr>>16)&0xfu);
+        const uintptr_t start=base&~(step-1);
+        const uintptr_t end=base+static_cast<uintptr_t>(count);
+        __asm__ volatile("dsb ish" ::: "memory");
+        for(uintptr_t a=start;a<end;a+=step)__asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        (void)base;(void)count;
+#endif
+    }
     // The top layer for the flip about to happen (base slot baseSlot already chosen): on the DMA pipes when the mode and the request allow
     // it, else taken off them if it was on. Returns the CTL_FLUSH bits the flip adds.
     uint32_t programTop(const OriginalLegacySwapRequest *request,int baseSlot) {
@@ -1225,6 +1250,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     }
                     dpuDmaInited=true;
                 }
+                cleanTopCache(directSlots[slot],memory->getLength());
                 NativeDpuWrite w[NATIVE_DPU_TOP_WRITES_MAX];uint32_t flush=0;
                 const unsigned n=native_dpu_top_writes(&dpuSetup,&plan,directSlots[slot].iova,stride,w,NATIVE_DPU_TOP_WRITES_MAX,&flush);
                 for(unsigned i=0;i<n;++i)mdp[w[i].offset/4]=w[i].value;
@@ -1652,6 +1678,10 @@ public:
         OSNumber *count=OSNumber::withNumber(uint64_t(n),32);
         if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
         OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
+        // QuartzCore's IOMFBDisplay skips its default cursor_layer when MGGetBoolAnswer("IsVirtualDevice") is true and
+        // reads the top-level CursorPlane property instead; without it, cursor_layer stays 0 and cursor swaps hit layer 0.
+        if(n>=2)setProperty("CursorPlane",1ULL,32);
+        else removeProperty("CursorPlane");
     }
     int layersControl(int set,int value) {
         if(!set)return int(layersMode);
