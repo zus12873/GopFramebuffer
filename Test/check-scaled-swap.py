@@ -36,6 +36,7 @@ validated_count = extract_method('    unsigned validatedCount() const {', '    v
 add_validated_method = extract_method('    bool addValidated(', '    const OriginalLegacySwapRequest *gpuRequest=nullptr;')
 validate_method = extract_method('    bool validateSwap(', '    // The original slot-188 caller')
 stage_method = extract_method('    void tryStageNext() {', '    void armLatchTimer(')
+layers_ctrl_method = extract_method('    int layersControl(', '    void layersCopy(')
 kick_method = extract_method('    void kickOnce() {', '    // The GPU client reported')
 retire_en_method = extract_method('    bool retirementEnabled(', '    bool retireSwap(')
 finish_method = extract_method('    void finishTransfer(', '#if defined(NATIVE_LEGACY_CANCEL_SWAPS)')
@@ -178,9 +179,11 @@ static struct Counters {
     uint64_t lastTransferBytes = 0;
     unsigned gpuWroteCalls = 0;
     bool gpuReady = true;
+    bool standbyAwake = true;
+    unsigned waitAwakeCalls = 0;
 } gC;
 static void sheng_display_standby_notify(bool off) { if (off) ++gC.standbyOffCalls; else ++gC.standbyOnCalls; }
-static void sheng_display_standby_wait_awake(void) {}
+static bool sheng_display_standby_wait_awake(void) { ++gC.waitAwakeCalls; return gC.standbyAwake; }
 static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
 
 static PE_Video gVideo = {};
@@ -238,6 +241,9 @@ struct Display {
     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
     // The second-layer state (NativeDpuLayers.h); mode 1 (one layer) as by default, so these paths behave as before.
     uint32_t layersMode = 1, layersStats[8] = {};
+    unsigned publishedLayers = 1, publishLayersCalls = 0;
+    bool fakeDpuSetupOk = true;
+    unsigned dpuSetupLoadCalls = 0;
     bool topActive = false, fakeTopOk = false;
     uint32_t fakeTopFlush = 0;
     uint32_t stagedStride = 0;
@@ -300,6 +306,8 @@ struct Display {
         if (pendingReq == r) { pendingReq = nextUntaken; nextUntaken = nullptr; }
         return true;
     }
+    void publishLayers(unsigned n) { publishedLayers = n; ++publishLayersCalls; }
+    bool dpuSetupLoad() { ++dpuSetupLoadCalls; return fakeDpuSetupOk; }
     void kickSwapQueue() { ++gC.kickCalls; }
 #include "methods.inc"
 };
@@ -813,6 +821,53 @@ int main() {
         d.pendingReq = nullptr; d.layersMode = 1; d.fakeTopOk = false; d.fakeTopFlush = 0;
     }
 
+    /* === 10. System-sleep flip skip (no gated DPU MMIO) + layersControl 1-layer fallback when directOn/dpuSetup fails === */
+    {
+        d.clearValidated();
+        const uint32_t full[4] = {0, 0, dispW, dispH}, cSrc[4] = {0, 0, 128, 128}, cDst[4] = {300, 400, 128, 128}, z[4] = {0, 0, 0, 0};
+        std::vector<unsigned char> fBuf(dispW * dispH * 4, 0x33), cBuf(128 * 128 * 4, 0xaa);
+        IOMemoryDescriptor fMem(fBuf.data(), fBuf.size()), cMem(cBuf.data(), cBuf.size());
+        FakeSurface fSurf(&fMem, dispW, dispH, dispW * 4, fBuf.size(), 0x42475241U, 0);
+        FakeSurface cSurf(&cMem, 128, 128, 512, cBuf.size(), 0x42475241U, 0);
+
+        /* 10a. Late direct full-screen flip during system sleep (wait_awake returns false): retires cleanly, zero DPU flip. */
+        auto lateFull = makeReq(&fSurf, dispW, dispH, full, full, 1, 0, 0);
+        d.layersMode = 3; d.directOn = true; d.directBoot = false; d.shownSlot = 0; d.fakeTopOk = true; d.fakeTopFlush = 0x208c0u;
+        gC = {}; gC.standbyAwake = false;
+        assert(d.validateSwap(&lateFull) && gC.lastAccepted);
+        d.pendingReq = &lateFull; d.transferred = false; d.latchRequest = nullptr; d.flipCalls = 0; d.flipTopCalls = 0;
+        d.kickOnce();
+        assert(gC.waitAwakeCalls == 1 && d.flipCalls == 0 && d.flipTopCalls == 0 && gC.directToBootCalls == 0);
+        assert(d.latchRequest == nullptr && !d.transferred && d.validatedCount() == 0 && gC.finishCalls == 1);
+
+        /* 10b. Late layer1-only cursor flip during system sleep: retires cleanly, zero flipTopOnly. */
+        auto lateCursor = makeReq(nullptr, dispW, dispH, z, z, 2, 0, 0, 0, 0, 0, &cSurf);
+        std::memcpy(lateCursor.raw + kRequestRect0 + 16, cSrc, 16);
+        std::memcpy(lateCursor.raw + kRequestRect1 + 16, cDst, 16);
+        gC = {}; gC.standbyAwake = false;
+        assert(d.validateSwap(&lateCursor) && gC.lastAccepted);
+        d.pendingReq = &lateCursor; d.transferred = false; d.flipTopCalls = 0;
+        d.kickOnce();
+        assert(gC.waitAwakeCalls == 1 && d.flipTopCalls == 0 && d.validatedCount() == 0 && gC.finishCalls == 1);
+
+        /* 10c. Late blank swap during system sleep: retires cleanly, zero directToBoot MMIO. */
+        auto lateBlank = makeReq(nullptr, dispW, dispH, z, z, 1, 1, 0);
+        gC = {}; gC.standbyAwake = false;
+        assert(d.validateSwap(&lateBlank) && gC.lastReason == 5);
+        d.pendingReq = &lateBlank; d.transferred = false;
+        d.kickOnce();
+        assert(gC.waitAwakeCalls == 1 && gC.directToBootCalls == 0 && d.validatedCount() == 0 && gC.finishCalls == 1);
+
+        /* 10d. layersControl(1, 3) falls back cleanly to 1-layer when directOn is false or dpuSetupLoad fails. */
+        d.directOn = false; d.fakeDpuSetupOk = true; d.publishedLayers = 2; d.layersMode = 3;
+        assert(d.layersControl(1, 3) == -1 && d.layersMode == 1 && d.layersStats[0] == 1 && d.publishedLayers == 1);
+        d.directOn = true; d.fakeDpuSetupOk = false; d.publishedLayers = 2; d.layersMode = 3;
+        assert(d.layersControl(1, 3) == -1 && d.layersMode == 1 && d.layersStats[0] == 1 && d.publishedLayers == 1);
+        d.directOn = true; d.fakeDpuSetupOk = true;
+        assert(d.layersControl(1, 3) == 0 && d.layersMode == 3 && d.layersStats[0] == 3 && d.publishedLayers == 2);
+        d.pendingReq = nullptr; d.layersMode = 1; d.fakeTopOk = false; d.fakeTopFlush = 0; gC = {};
+    }
+
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");
     return 0;
 }
@@ -820,7 +875,7 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     root = Path(directory)
-    (root / 'methods.inc').write_text('\n'.join([validated_core, validated_count, add_validated_method, stage_method, kick_host, retire_en_method, finish_method, validate_method]))
+    (root / 'methods.inc').write_text('\n'.join([validated_core, validated_count, add_validated_method, stage_method, layers_ctrl_method, kick_host, retire_en_method, finish_method, validate_method]))
     (root / 'test.cpp').write_text(harness)
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',

@@ -86,4 +86,15 @@ for marker in ('static constexpr unsigned kValidatedCap=64;',
         fail(f'NativeLegacyDisplay.cpp missing validated-table guard {marker!r}')
 if 'validated[0]=request;' in src:
     fail('addValidated must never silently overwrite validated[0]')
+# startDirect() must run before default dpu-layers/layersControl publishes 2-layer capability, and mode 3 must
+# fall back to 1-layer whenever directOn or dpuSetupLoad() fails.
+start_fn = src[src.index('        publishLayers(1);'):src.index('    void publishLayers(')]
+if not (start_fn.index('startDirect();') < start_fn.index('layersControl(1,int(initLayers))')):
+    fail('startDirect() must run before layersControl() publishes 2-layer capability')
+ctrl_fn = src[src.index('    int layersControl('):src.index('    bool waitDisplayAwake(')]
+if 'if(value>=3 && (!directOn || !dpuSetupLoad()))' not in ctrl_fn or 'publishLayers(1u);' not in ctrl_fn:
+    fail('layersControl(1, 3) must fall back to 1-layer when directOn or dpuSetupLoad() fails')
+# DPU flip paths must respect waitDisplayAwake() returning false during system sleep (no gated MMIO).
+if 'bool waitDisplayAwake() const' not in src or 'if(!waitDisplayAwake())' not in kick:
+    fail('kickOnce must skip DPU MMIO when waitDisplayAwake() returns false')
 print('dpu layers wiring: PASS')

@@ -324,7 +324,7 @@ extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t 
 extern "C" {volatile uint32_t native_legacy_panel_off=0;}
 static bool gPanelBlanked=false;
 extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
-extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
 // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
 // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
@@ -1238,6 +1238,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const OriginalLegacySwapRequest *request=stagedRequest;
         const int slot=stagedSlot;
         const uint32_t stride=stagedStride;
+        if(!waitDisplayAwake()) {
+            untake(request);
+            clearStaged();
+            transferred=true;
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
         if(phase1) {
             pendingContentHash=stagedContentHash;
             pendingObs5FrameId=stagedObs5FrameId;
@@ -1799,17 +1806,18 @@ public:
             obsSet(0,3);
         }
         publishLayers(1);
-        unsigned initLayers=1;
-        if(!PE_parse_boot_argn("dpu-layers",&initLayers,sizeof(initLayers)) && &sheng_default_dpu_layers)
-            initLayers=unsigned(sheng_default_dpu_layers());
-        if(initLayers!=1)layersControl(1,int(initLayers));
         unsigned pllMode=1;PE_parse_boot_argn("gop-vsync-pll",&pllMode,sizeof(pllMode));
         gopVsyncPll=(pllMode!=0);
         unsigned latch2Stage=1;PE_parse_boot_argn("gop-latch-2stage",&latch2Stage,sizeof(latch2Stage));
         gopLatch2Stage=(gopVsyncPll && latch2Stage!=0);
         unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
         gopTimedPresent=(tpMode!=0);
-        startVsync();startDirect();return true;
+        startVsync();startDirect();
+        unsigned initLayers=1;
+        if(!PE_parse_boot_argn("dpu-layers",&initLayers,sizeof(initLayers)) && &sheng_default_dpu_layers)
+            initLayers=unsigned(sheng_default_dpu_layers());
+        if(initLayers!=1)(void)layersControl(1,int(initLayers));
+        return true;
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
@@ -1828,9 +1836,18 @@ public:
     int layersControl(int set,int value) {
         if(!set)return int(layersMode);
         if(!native_dpu_layers_valid(value))return -2;
+        if(value>=3 && (!directOn || !dpuSetupLoad())) {
+            layersMode=1u;layersStats[0]=1u;
+            publishLayers(1u);
+            return -1;
+        }
+        if(value>=2 && directOn)(void)dpuSetupLoad();
         layersMode=uint32_t(value);layersStats[0]=layersMode;
         publishLayers(unsigned(native_dpu_layers_published(value)));
         return 0;
+    }
+    bool waitDisplayAwake() const {
+        return !&sheng_display_standby_wait_awake || sheng_display_standby_wait_awake();
     }
     void layersCopy(uint32_t out[8]) const {for(unsigned i=0;i<8;++i)out[i]=layersStats[i];}
     bool startDisplay(IOService *provider) {
@@ -1952,17 +1969,18 @@ public:
             if(surfaces[1] && !(masks[0]&1U) && (masks[0]&2U)) {
                 if(layersMode>=3 && directOn && !directBoot && shownSlot>=0) {
                     if(fenceTimer && !latchRequest && !gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
-                    if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
-                    noteScanTaken(request,native_display::ScanReturn::kUnchanged);
-                    native_legacy_swap_stage(1);
-                    const uint32_t topFlush=programTop(request,shownSlot);
-                    if(topFlush) {
-                        flipTopOnly(topFlush);
-                        native_legacy_direct[0]=native_legacy_direct[0]+1;
-                        stat(9);note(4,shownSlot,request);noteFlipDelay(request);
-                        pendingSlot=shownSlot;latchRequest=request;transferred=true;
-                        latchStart=mach_absolute_time();armLatchTimer(true);
-                        return;
+                    if(waitDisplayAwake()) {
+                        noteScanTaken(request,native_display::ScanReturn::kUnchanged);
+                        native_legacy_swap_stage(1);
+                        const uint32_t topFlush=programTop(request,shownSlot);
+                        if(topFlush) {
+                            flipTopOnly(topFlush);
+                            native_legacy_direct[0]=native_legacy_direct[0]+1;
+                            stat(9);note(4,shownSlot,request);noteFlipDelay(request);
+                            pendingSlot=shownSlot;latchRequest=request;transferred=true;
+                            latchStart=mach_absolute_time();armLatchTimer(true);
+                            return;
+                        }
                     }
                 }
                 transferred=true;
@@ -1971,16 +1989,17 @@ public:
             }
             if(!surfaces[1] && !(masks[0]&1U) && (masks[0]&2U)) {
                 if(directOn && !directBoot && topActive && shownSlot>=0) {
-                    if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
-                    noteScanTaken(request,native_display::ScanReturn::kUnchanged);
-                    const uint32_t topOff=programTop(nullptr,shownSlot);
-                    if(topOff) {
-                        flipTopOnly(topOff);
-                        native_legacy_direct[0]=native_legacy_direct[0]+1;
-                        stat(9);note(4,shownSlot,request);noteFlipDelay(request);
-                        pendingSlot=shownSlot;latchRequest=request;transferred=true;
-                        latchStart=mach_absolute_time();armLatchTimer(true);
-                        return;
+                    if(waitDisplayAwake()) {
+                        noteScanTaken(request,native_display::ScanReturn::kUnchanged);
+                        const uint32_t topOff=programTop(nullptr,shownSlot);
+                        if(topOff) {
+                            flipTopOnly(topOff);
+                            native_legacy_direct[0]=native_legacy_direct[0]+1;
+                            stat(9);note(4,shownSlot,request);noteFlipDelay(request);
+                            pendingSlot=shownSlot;latchRequest=request;transferred=true;
+                            latchStart=mach_absolute_time();armLatchTimer(true);
+                            return;
+                        }
                     }
                 }
                 transferred=true;
@@ -2004,6 +2023,12 @@ public:
             }
             if(snapshotPin.deferFallbackKickIfActive())return;
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            if(!waitDisplayAwake()) {
+                transferred=true;
+                stat(8);note(8,-1,request);
+                finishTransfer(request,false,mach_absolute_time());
+                return;
+            }
             directToBoot();
             noteScanTaken(request,&scanBlank);
             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
@@ -2088,9 +2113,13 @@ public:
                     pendingFlipSubmitUs = nowUs();
                     pendingFenceWaitUs = lastFenceWaitUs;
                 }
+                if(!waitDisplayAwake()) {
+                    transferred=true;
+                    finishTransfer(request,false,mach_absolute_time());
+                    return;
+                }
                 noteScanTaken(request,directSlots[slot].memory);
                 native_legacy_swap_stage(1);
-                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
                 const uint32_t topFlush=programTop(request,slot);
                 flip(directSlots[slot].iova,uint32_t(sourceStride),topFlush);directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
@@ -2112,7 +2141,11 @@ public:
             if(!gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
         }
         if(snapshotPin.deferFallbackKickIfActive())return;
-        if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+        if(!waitDisplayAwake()) {
+            transferred=true;
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
