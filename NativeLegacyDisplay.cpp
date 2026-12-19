@@ -328,7 +328,7 @@ extern "C" bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa,const IOMem
 extern "C" {volatile uint32_t native_legacy_panel_off=0;}
 static bool gPanelBlanked=false;
 extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
-extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
 // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
 // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
@@ -1234,6 +1234,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             kickSwapQueue();
         }
     }
+    bool waitDisplayAwake() const {
+        return !&sheng_display_standby_wait_awake || sheng_display_standby_wait_awake();
+    }
     void flipStagedNow() {
         if(!stagedRequest || stagedSlot<0)return;
         if(stagedRequest!=pendingSwapRequest()) {
@@ -1246,6 +1249,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const OriginalLegacySwapRequest *request=stagedRequest;
         const int slot=stagedSlot;
         const uint32_t stride=stagedStride;
+        if(!waitDisplayAwake()) {
+            untake(request);
+            clearStaged();
+            transferred=true;
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
         if(phase1) {
             pendingContentHash=stagedContentHash;
             pendingObs5FrameId=stagedObs5FrameId;
@@ -1637,7 +1647,7 @@ public:
         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
             auto *d=static_cast<NativeLegacyDisplay *>(owner);
             d->disarmFenceWatch();
-            d->directToBoot();
+            if(d->waitDisplayAwake())d->directToBoot();
             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
             d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
             d->vsyncPllAnchor=0;d->latchCoarseWake=false;
@@ -1843,6 +1853,12 @@ public:
             }
             if(snapshotPin.deferFallbackKickIfActive())return;
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            if(!waitDisplayAwake()) {
+                transferred=true;
+                stat(8);note(8,-1,request);
+                finishTransfer(request,false,mach_absolute_time());
+                return;
+            }
             directToBoot();
             noteScanTaken(request,&scanBlank);
             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
@@ -1929,9 +1945,13 @@ public:
                     pendingFlipSubmitUs = nowUs();
                     pendingFenceWaitUs = lastFenceWaitUs;
                 }
+                if(!waitDisplayAwake()) {
+                    transferred=true;
+                    finishTransfer(request,false,mach_absolute_time());
+                    return;
+                }
                 noteScanTaken(request,directSlots[slot].memory);
                 native_legacy_swap_stage(1);
-                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
                 flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 if(phase1) {
@@ -1952,7 +1972,11 @@ public:
             if(!gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
         }
         if(snapshotPin.deferFallbackKickIfActive())return;
-        if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+        if(!waitDisplayAwake()) {
+            transferred=true;
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);

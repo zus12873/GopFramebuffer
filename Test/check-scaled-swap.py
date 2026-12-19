@@ -18,9 +18,23 @@ for marker in (
     'RGBLayer_MaxScale',
     'native_legacy_blit_scaled(',
     'native_legacy_is_full_rect(',
+    'extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));',
+    'if(!waitDisplayAwake()) {',
+    'if(d->waitDisplayAwake())d->directToBoot();',
 ):
     if marker not in text:
         raise SystemExit(f'FAIL: NativeLegacyDisplay.cpp missing expected anchor: {marker!r}')
+
+if 'extern "C" void sheng_display_standby_wait_awake' in text:
+    raise SystemExit('FAIL: sheng_display_standby_wait_awake must return bool, not void')
+if 'if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();' in text:
+    raise SystemExit('FAIL: NativeLegacyDisplay.cpp ignores sheng_display_standby_wait_awake return value')
+for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            if(d->waitDisplayAwake())d->directToBoot();',
+             '            if(!waitDisplayAwake()) {\n                transferred=true;\n                stat(8);note(8,-1,request);\n                finishTransfer(request,false,mach_absolute_time());\n                return;\n            }\n            directToBoot();',
+             '                if(!waitDisplayAwake()) {\n                    transferred=true;\n                    finishTransfer(request,false,mach_absolute_time());\n                    return;\n                }\n                noteScanTaken(request,directSlots[slot].memory);',
+             '        if(snapshotPin.deferFallbackKickIfActive())return;\n        if(!waitDisplayAwake()) {\n            transferred=true;\n            finishTransfer(request,false,mach_absolute_time());\n            return;\n        }\n        directToBoot();'):
+    if site not in text:
+        raise SystemExit(f'FAIL: missing guarded DPU MMIO site: {site!r}')
 
 def extract_method(start_marker, end_marker):
     if start_marker not in text:
@@ -155,7 +169,8 @@ static uint64_t native_legacy_center_half[2];
 static uint64_t native_legacy_early_retires;
 static bool gPanelBlanked = false;
 static void sheng_display_standby_notify(bool) {}
-static void sheng_display_standby_wait_awake(void) {}
+static bool gStandbyAwake = true;
+static bool sheng_display_standby_wait_awake(void) { return gStandbyAwake; }
 static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
 
 static struct Counters {
@@ -243,7 +258,8 @@ struct Display {
     bool stagedReady = false;
     int fakeFenceTimer = 1;
     int *fenceTimer = &fakeFenceTimer;
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; };
+    struct UbwcInfo { bool active = false; };
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; UbwcInfo ubwc; };
     DirectSlot directSlots[4] = {};
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
@@ -272,14 +288,14 @@ struct Display {
     void noteScanTaken(const OriginalLegacySwapRequest *, const void *) {}
     int directSlot(OSObject *s, IOMemoryDescriptor *m) {
         ++gC.directSlotCalls;
-        directSlots[1] = {s, m, 0x10000000U};
+        directSlots[1] = {s, m, 0x10000000U, {}};
         return 1;
     }
     bool gpuWrote(const OriginalLegacySwapRequest *, const DirectSlot *, E1Snapshot *) {
         ++gC.gpuWroteCalls;
         return gC.gpuReady;
     }
-    void flip(uint32_t, uint32_t) { ++flipCalls; }
+    void flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; }
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }
@@ -543,6 +559,48 @@ int main() {
         d.pendingReq = nullptr;
     }
 
+    {
+        /* waitDisplayAwake() must gate DPU MMIO when system sleep holds the display down. */
+        gStandbyAwake = true;
+        assert(d.waitDisplayAwake());
+        gStandbyAwake = false;
+        assert(!d.waitDisplayAwake());
+
+        /* Direct-slot kickOnce() must retire cleanly without touching flip()/directToBoot(). */
+        const uint64_t st = uint64_t(dispW) * 4 + 128;
+        std::vector<unsigned char> pixels(size_t(st * dispH), 0x22);
+        IOMemoryDescriptor mem(pixels.data(), pixels.size());
+        FakeSurface surf(&mem, dispW, dispH, st, pixels.size(), 0x42475241U, 0);
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        auto req = makeReq(&surf, dispW, dispH, full, full, 1, 0, 0);
+        gC = {};
+        gC.cpuPresentArg = 1;
+        gC.retireOk = true;
+        d.directOn = true;
+        d.directBoot = false;
+        d.shownSlot = 0;
+        d.pendingSlot = -1;
+        d.latchRequest = nullptr;
+        d.flipCalls = 0;
+        assert(d.validateSwap(&req));
+        d.pendingReq = &req;
+        d.kickOnce();
+        assert(d.flipCalls == 0 && gC.directToBootCalls == 0 && gC.finishCalls == 1 && !d.transferred);
+
+        /* Blank-frame kickOnce() must also skip directToBoot() and retire cleanly during sleep. */
+        auto blankReq = makeReq(nullptr, dispW, dispH, full, full, 0, 0, 0);
+        gC = {};
+        gC.cpuPresentArg = 1;
+        gC.retireOk = true;
+        d.flipCalls = 0;
+        d.addValidated(&blankReq);
+        d.pendingReq = &blankReq;
+        d.kickOnce();
+        assert(d.flipCalls == 0 && gC.directToBootCalls == 0 && gC.finishCalls == 1 && !d.transferred);
+        gStandbyAwake = true;
+        d.pendingReq = nullptr;
+    }
+
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");
     return 0;
 }
@@ -550,7 +608,8 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     root = Path(directory)
-    (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, retire_en_method, finish_method, validate_method]))
+    wait_awake_method = extract_method('    bool waitDisplayAwake() const {', '    void flipStagedNow() {')
+    (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, retire_en_method, finish_method, validate_method, wait_awake_method]))
     (root / 'test.cpp').write_text(harness)
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
