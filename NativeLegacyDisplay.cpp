@@ -1498,12 +1498,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_direct[5]=native_legacy_direct[5]+us;
         const int prevShown=shownSlot;
         shownSlot=pendingSlot;pendingSlot=-1;
-        if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
-            if(ops->scanoutReleased)ops->scanoutReleased(ops->context);
-            else native_dpu_scanout_released();
-        } else {
-            native_dpu_scanout_released();
-        }
+        // native_dpu_scanout_released() invokes ops->scanoutReleased once and then
+        // wakes Adreno waiters; calling the hook directly would skip Adreno.
+        native_dpu_scanout_released();
         stat(10);note(5,shownSlot,latchRequest);
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
         const uint64_t confirmedTime=pending?0:latchNow;
