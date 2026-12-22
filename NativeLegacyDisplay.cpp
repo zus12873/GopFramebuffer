@@ -329,6 +329,11 @@ extern "C" {volatile uint32_t native_legacy_panel_off=0;}
 static bool gPanelBlanked=false;
 extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
 extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+extern "C" void sheng_touch_lid_changed(void) __attribute__((weak_import));
+static inline void setPanelOffState(uint32_t off) {
+    const uint32_t prev=__atomic_exchange_n(&native_legacy_panel_off,off,__ATOMIC_ACQ_REL);
+    if(prev!=off && &sheng_touch_lid_changed)sheng_touch_lid_changed();
+}
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
 // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
 // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
@@ -726,6 +731,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool directOn=false,directBoot=true;
     IOInterruptEventSource *vblankWakeSource; // no initializer: zero-allocated by IOKit
     bool gopHwVblank;                         // no initializer: zero-allocated by IOKit
+    bool bootFbCleared;                       // no initializer: zero-allocated by IOKit
     static void hwVblankCallback(void *ctx) {
         auto *d=static_cast<NativeLegacyDisplay *>(ctx);
         if(d && d->vblankWakeSource)d->vblankWakeSource->interruptOccurred(nullptr,nullptr,0);
@@ -1494,6 +1500,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         shownSlot=pendingSlot;pendingSlot=-1;
         if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
             if(ops->scanoutReleased)ops->scanoutReleased(ops->context);
+            else native_dpu_scanout_released();
+        } else {
+            native_dpu_scanout_released();
         }
         stat(10);note(5,shownSlot,latchRequest);
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
@@ -1527,6 +1536,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         timedKickDeferred=false;
         kickSwapQueue();
     }
+    void clearBootFbBlack() {
+        if(!bootMapping)return;
+        PE_Video blank={};
+        uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+        if(!PE_current_console(&blank) && blank.v_baseAddr==bootMapping->getPhysicalAddress() &&
+           blank.v_width==bw && blank.v_height==bh && blank.v_depth==32 && !blank.v_rotate &&
+           native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+            native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U);
+            __asm__ volatile("dsb sy" ::: "memory");
+            bootFbCleared=true;
+        }
+    }
     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
     void directToBoot() {
         latchCoarseWake=false;
@@ -1534,6 +1556,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
+        // Never flip DPU scanout back to boot GOP memory while it still holds the boot/loading image.
+        if(!bootFbCleared)clearBootFbBlack();
         flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
@@ -1763,8 +1787,8 @@ public:
         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         if(status==kIOReturnSuccess) {
-            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(true);}
-            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}
+            if(ordinal==0){setPanelOffState(1u);if(&sheng_display_standby_notify)sheng_display_standby_notify(true);}
+            else if(ordinal==1 && !gPanelBlanked){setPanelOffState(0u);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}
         }
         native_legacy_pm_observed(4,status,ordinal);return status;
     }
@@ -1859,13 +1883,14 @@ public:
                 finishTransfer(request,false,mach_absolute_time());
                 return;
             }
-            directToBoot();
-            noteScanTaken(request,&scanBlank);
             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
+            bootFbCleared=true;
+            directToBoot();
+            noteScanTaken(request,&scanBlank);
             shadowValid=false;
             transferred=true;
             native_legacy_frame_observed(1,0,0,0,0,0);
@@ -2381,8 +2406,8 @@ public:
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
             handOffConsole();
 #endif
-            if(reason==5){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
-            else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
+            if(reason==5){gPanelBlanked=true;setPanelOffState(1u);}
+            else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;setPanelOffState(0u);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
         else removeValidated(request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;

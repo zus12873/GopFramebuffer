@@ -30,7 +30,8 @@ if 'extern "C" void sheng_display_standby_wait_awake' in text:
 if 'if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();' in text:
     raise SystemExit('FAIL: NativeLegacyDisplay.cpp ignores sheng_display_standby_wait_awake return value')
 for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            if(d->waitDisplayAwake())d->directToBoot();',
-             '            if(!waitDisplayAwake()) {\n                transferred=true;\n                stat(8);note(8,-1,request);\n                finishTransfer(request,false,mach_absolute_time());\n                return;\n            }\n            directToBoot();',
+             '            if(!waitDisplayAwake()) {\n                transferred=true;\n                stat(8);note(8,-1,request);\n                finishTransfer(request,false,mach_absolute_time());\n                return;\n            }\n            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n            }\n            __asm__ volatile("dsb sy" ::: "memory");\n            bootFbCleared=true;\n            directToBoot();',
+             '        if(!bootFbCleared)clearBootFbBlack();\n        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;',
              '                if(!waitDisplayAwake()) {\n                    transferred=true;\n                    finishTransfer(request,false,mach_absolute_time());\n                    return;\n                }\n                noteScanTaken(request,directSlots[slot].memory);',
              '        if(snapshotPin.deferFallbackKickIfActive())return;\n        if(!waitDisplayAwake()) {\n            transferred=true;\n            finishTransfer(request,false,mach_absolute_time());\n            return;\n        }\n        directToBoot();'):
     if site not in text:
@@ -168,6 +169,12 @@ static uint32_t native_legacy_panel_off;
 static uint64_t native_legacy_center_half[2];
 static uint64_t native_legacy_early_retires;
 static bool gPanelBlanked = false;
+static unsigned gTouchLidNotifies = 0;
+static void sheng_touch_lid_changed(void) { ++gTouchLidNotifies; }
+static inline void setPanelOffState(uint32_t off) {
+    const uint32_t prev = __atomic_exchange_n(&native_legacy_panel_off, off, __ATOMIC_ACQ_REL);
+    if (prev != off) sheng_touch_lid_changed();
+}
 static void sheng_display_standby_notify(bool) {}
 static bool gStandbyAwake = true;
 static bool sheng_display_standby_wait_awake(void) { return gStandbyAwake; }
@@ -241,7 +248,7 @@ struct Display {
     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
     bool primary = true, logicalPM = true, transferred = false, gpuBypass = false, gpuRetired = false;
     bool timedKickDeferred = false;
-    bool directOn = true, directBoot = false, gopDirectPipeline = true, phase1 = false;
+    bool directOn = true, directBoot = false, bootFbCleared = false, gopDirectPipeline = true, phase1 = false;
     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
     uint32_t stagedStride = 0;
     const OriginalLegacySwapRequest *validated[8] = {};
