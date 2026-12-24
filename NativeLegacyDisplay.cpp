@@ -465,6 +465,11 @@ static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
 static const NativeDpuBackendOps *gDpuBackendOps=nullptr;
 static volatile uint64_t gDpuBackendGen=0;
 static volatile uint64_t gDpuBackendSeq=0;
+static constexpr unsigned kProtectedScanoutSlots=4;
+static volatile uint64_t gProtectedSlotAnchor[kProtectedScanoutSlots]={};
+static volatile uint64_t gProtectedSlotPhysical[kProtectedScanoutSlots]={};
+static volatile uint32_t gProtectedSlotMask=0;
+static volatile uint32_t gBackendRemovedWhileLive=0;
 // Writer mutual exclusion for gDpuBackendOps / gDpuBackendGen: only one writer may transition
 // gDpuBackendSeq from even (2k) to odd (2k+1) at a time. Registration/unregistration runs only from
 // non-interrupt kext start/stop thread context; callers of native_dpu_unregister_backend must keep
@@ -495,6 +500,7 @@ static inline ActiveDpuBackend loadActiveDpuBackend() {
 extern "C" volatile uint64_t native_legacy_relbuf_notified=0;
 extern "C" volatile uint64_t native_legacy_latchup_broken=0;
 extern "C" IOReturn native_legacy_relbuf_notify(void *display,uint32_t swapID,uint64_t time1,uint64_t time2);
+extern "C" void native_adreno_scanout_released(void) __attribute__((weak_import));
 class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
 static IOLock *gSnapshotLock=nullptr;
@@ -581,7 +587,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     const OriginalLegacySwapRequest *gpuRequest=nullptr;
     uint64_t gpuTraceRequest=0;
     uint64_t gpuLength=0;
-    bool gpuBypass=false;
+    const OriginalLegacySwapRequest *gpuBypassRequest=nullptr;
     // The swap of the frame the GPU client is copying already retired (boot-arg early-retire, default 1). Retiring the offered
     // swap releases the frame shown before it, whose copy has finished (transferred held this one back); the offered frame itself stays
     // in use until the next swap retires, so the compositor never writes a frame the GPU is still reading.
@@ -619,6 +625,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     volatile uint32_t *mdp=nullptr;
     uint64_t *directPages=nullptr;
     IOTimerEventSource *latchTimer=nullptr;
+    IOTimerEventSource *wakeTimer=nullptr;
     const OriginalLegacySwapRequest *latchRequest=nullptr;
     uint64_t latchStart=0,directClock=0,lastConfirmedLatchUs=0,obsValidatedUs=0;
     uint64_t pendingFlipSubmitUs=0,pendingContentHash=0,prevConfirmedHash=0;
@@ -867,7 +874,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 backendStartDeferred=true;
             } else if(b.ops && b.ops->start) {
                 if(!panelPowerOff && !standbyRequested && displayMmioReady()) {
-                    if(!ensureBackendStarted())backendStartDeferred=true;
+                    (void)ensureBackendStarted();
                 } else {
                     backendStartDeferred=true;
                 }
@@ -971,7 +978,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         Submitted,    // programmed by the backend or by the linear path
         Busy,         // the backend that owns scanout refused it for now: defer and retry, never program linearly
         Unsubmitted,  // nothing was programmed and retrying cannot help (UBWC frame the backend does not scan out)
+        NeedsReslot,  // deferred backend startup just completed on a linear slot: re-resolve UBWC + fences first
     };
+    enum class BackendStartStatus : uint8_t { Active, Contended, Absent, NotReady, Failed };
     // Backend ownership: once a backend has submitted a flip it keeps programming the display pipes until stop()
     // quiesces the display. From then on the linear VIG0/VIG1 + CTL_FLUSH=0x3 path is never used again, even if the
     // backend is stopped, unregistered, replaced or reports a layout as unsupported: a refusal is then Busy (retry),
@@ -996,21 +1005,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool standbyRequested=false;               // sheng_display_standby_notify(true) issued; clocks may gate
     bool displayAwakeConfirmed=false;          // last waitDisplayAwake() or startDirect() confirmed clocks awake
     bool bootCallerResuming=false;             // resumeBootCaller() re-entering kickOnce() with boot already latched
-    bool ensureBackendStarted() {
+    BackendStartStatus ensureBackendStarted() {
         const ActiveDpuBackend b=loadActiveDpuBackend();
-        if(b.contended){backendStartDeferred=true;return false;}
-        if(!b.ops || !b.ops->start)return false;
-        if(backendActive && b.gen==backendStartedGen)return true;
-        if(!displayMmioReady())return false;
+        if(b.contended){backendStartDeferred=true;return BackendStartStatus::Contended;}
+        if(!b.ops || !b.ops->start){backendStartDeferred=false;return BackendStartStatus::Absent;}
+        if(backendActive && b.gen==backendStartedGen){backendStartDeferred=false;return BackendStartStatus::Active;}
+        if(!displayMmioReady()){backendStartDeferred=true;return BackendStartStatus::NotReady;}
         uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
         if(b.ops->start(b.ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
             backendActive=true;
             backendStartedGen=b.gen;
             hasBackendLayout=false;
             backendStartDeferred=false;
-            return true;
+            return BackendStartStatus::Active;
         }
-        return false;
+        backendStartDeferred=false;
+        return BackendStartStatus::Failed;
     }
     // Distinguishing refusals: for the Sheng DPU9 backend canScanout() only reports layout support (it is also false
     // when the backend is stopped), while present() is also false while an earlier commit is unlatched. ABI v1 gives no
@@ -1022,11 +1032,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const native_dpu::UbwcInfo ubwc=(slot && slot->ubwc.active)?slot->ubwc:native_dpu::UbwcInfo{};
         const uint32_t effStride=ubwc.active?ubwc.pixelPitch:stride;
         if(backendStartDeferred) {
-            if(displayMmioReady())ensureBackendStarted();
-            if(!backendActive) {
+            const BackendStartStatus st=ensureBackendStarted();
+            if(st==BackendStartStatus::Active) {
+                if(slot && !ubwc.active) {
+                    // Deferred startup just completed on a pre-startup linear slot: restart mapping & fencing
+                    // so any registered UBWC companion is resolved and fenced before submission.
+                    hasBackendLayout=false;
+                    return FlipOutcome::NeedsReslot;
+                }
+            } else if(st==BackendStartStatus::Contended || st==BackendStartStatus::NotReady) {
+                lastFlipContended=true;
                 hasBackendLayout=false;
                 return ubwc.active ? FlipOutcome::Unsubmitted : FlipOutcome::Busy;
             }
+            // Absent or Failed: backendStartDeferred is now cleared; fall through to backendOwned / linear fallback.
         }
         const ActiveDpuBackend b=loadActiveDpuBackend();
         if(b.contended){lastFlipContended=true;return FlipOutcome::Busy;}
@@ -1131,9 +1150,68 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         latchCoarseWake=false;
         if(latchTimer)latchTimer->setTimeoutUS(2000);
     }
+    void publishProtectedScanoutState() const {
+        uint32_t mask=unconfirmedSlotMask;
+        if(shownSlot>=0 && shownSlot<int(kDirectSlots))mask|=(1u<<unsigned(shownSlot));
+        if(pendingSlot>=0 && pendingSlot<int(kDirectSlots))mask|=(1u<<unsigned(pendingSlot));
+        if(stagedSlot>=0 && stagedSlot<int(kDirectSlots))mask|=(1u<<unsigned(stagedSlot));
+        for(unsigned k=0;k<kDirectSlots && k<kProtectedScanoutSlots;++k) {
+            if(snapshotPin.isPinnedSlot(int(k)))mask|=(1u<<k);
+            __atomic_store_n(&gProtectedSlotAnchor[k],directSlots[k].anchorPhysical,__ATOMIC_RELEASE);
+            __atomic_store_n(&gProtectedSlotPhysical[k],directSlots[k].physical,__ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&gProtectedSlotMask,mask,__ATOMIC_RELEASE);
+        if(mask==0u && __atomic_exchange_n(&gBackendRemovedWhileLive,0u,__ATOMIC_ACQ_REL)!=0u) {
+            if(&native_adreno_scanout_released)native_adreno_scanout_released();
+        }
+    }
+    bool requestIsBlank(const OriginalLegacySwapRequest *r) const {
+        if(!r)return false;
+        OSObject *surf=nullptr;
+        memcpy(&surf,reinterpret_cast<const unsigned char *>(r)+kRequestSurfaces,sizeof(surf));
+        return surf==nullptr;
+    }
+    bool queueHasNonBlankAfter(const OriginalLegacySwapRequest *completed) const {
+        const OriginalLegacySwapRequest *it=pendingSwapRequest();
+        if(it && it==completed)it=queuedAfter(it);
+        for(unsigned steps=0;it && steps<16;++steps,it=queuedAfter(it)) {
+            if(isValidated(it) && !requestIsBlank(it))return true;
+        }
+        return false;
+    }
+    void reconcileBlankStandbyAfter(const OriginalLegacySwapRequest *completedBlank) {
+        if(panelPowerOff || (gPanelBlanked && !queueHasNonBlankAfter(completedBlank))) {
+            standbyRequested=true;displayAwakeConfirmed=false;
+            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
+        }
+    }
+    // Centralized standby/head-resumption decision (used on PM-on, queue advancement, timer consumption, and kickOnce).
+    // Returns true when the current validated head may proceed (either fast-completing an already-black blank without
+    // waking, or initiating wake by clearing standbyRequested and Sheng wantOff so MMIO becomes ready).
+    bool prepareHeadForResume(bool *fastBlankOut=nullptr,bool restoreFallbackAwake=true) {
+        if(fastBlankOut)*fastBlankOut=false;
+        if(panelPowerOff || !gPanelBlanked)return false;
+        const OriginalLegacySwapRequest *head=stagedRequest?stagedRequest:pendingSwapRequest();
+        if(!head || !isValidated(head))return false;
+        const bool isBlank=requestIsBlank(head);
+        if(isBlank && !stagedRequest && directBoot && bootPreFilledBlack) {
+            if(fastBlankOut)*fastBlankOut=true;
+            return true;
+        }
+        if(standbyRequested) {
+            standbyRequested=false;
+            if(&sheng_display_standby_notify)sheng_display_standby_notify(false);
+            if(restoreFallbackAwake && !&sheng_display_standby_mmio_ready &&
+               (!&sheng_system_sleeping || __atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE)==0u)) {
+                displayAwakeConfirmed=(!&sheng_display_standby_wait_awake) || sheng_display_standby_wait_awake();
+            }
+        }
+        return true;
+    }
     void armSuspendedConfirmPoll() {
         latchCoarseWake=false;
         if(latchTimer)latchTimer->setTimeoutUS(10000);
+        else if(wakeTimer)wakeTimer->setTimeoutUS(10000);
     }
     bool canTimerKickNow() {
         return !panelPowerOff && !standbyRequested && displayMmioReady();
@@ -1151,7 +1229,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!stagedRequest && !pendingSwapRequest()){pendingQueueKick=false;return;}
         if(latchRequest || backendFlipDeferred || backendBootConfirmPending ||
            gpuRequest || snapshotPin.hasDeferredRetire())return;
-        if(!canTimerKickNow()) {
+        bool fastBlank=false;
+        if(!panelPowerOff && gPanelBlanked)(void)prepareHeadForResume(&fastBlank);
+        if(!fastBlank && !canTimerKickNow()) {
             ensurePendingConfirmArmed();
             return;
         }
@@ -1167,7 +1247,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void resumeSuspendedConfirmation() {
         if(backendStartDeferred && !panelPowerOff && !standbyRequested && displayMmioReady())
-            ensureBackendStarted();
+            (void)ensureBackendStarted();
         if(backendConfirmSuspended) {
             if(!backendBootConfirmPending && !latchRequest) {
                 backendConfirmSuspended=false;
@@ -1229,7 +1309,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const OriginalLegacySwapRequest *head=pendingSwapRequest();
         const bool hasWork=(head!=nullptr && (retired || head!=completedRequest));
         if(hasWork) {
-            if(allowKick && canTimerKickNow()) {
+            bool fastBlank=false;
+            if(!panelPowerOff)prepareHeadForResume(&fastBlank);
+            if(allowKick && (fastBlank || canTimerKickNow())) {
                 pendingQueueKick=false;
                 ensurePendingConfirmArmed();
                 kickSwapQueue();
@@ -1245,6 +1327,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // retirement protection is honoured (including allowKick), and the queue is released even when retirement is disabled.
     void failUnshownSwap(const OriginalLegacySwapRequest *request,bool allowKick=true) {
         if(!request){advanceQueueAfterCompletion(nullptr,false,allowKick);return;}
+        const bool wasBlank=requestIsBlank(request);
+        if(gpuBypassRequest==request)gpuBypassRequest=nullptr;
         untake(request);
         if(snapshotPin.active() && snapshotPin.deferRetireIfNeeded(request,0,shownSlot,shownSlot,nullptr,true,allowKick)) {
             transferred=true;
@@ -1253,6 +1337,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         const bool retired=retireSwap(request,true,0,true);
         if(!retired)removeValidated(request);
+        if(wasBlank)reconcileBlankStandbyAfter(request);
         advanceQueueAfterCompletion(request,retired,allowKick);
     }
     // Bookkeeping shared by every slot submission (flipStagedNow, the direct kickOnce path, and a successful retry).
@@ -1278,6 +1363,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         stat(9);note(4,slot,request);noteFlipDelay(request);
         shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
+        publishProtectedScanoutState();
         latchStart=mach_absolute_time();armLatchTimer(true);
         if(gopDirectPipeline)tryStageNext();
     }
@@ -1290,6 +1376,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         bootScanoutUncertain=false;
         unconfirmedSlotMask=0;
         directBoot=true;shownSlot=-1;shownStride=kBootStride;
+        publishProtectedScanoutState();
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
     void resumeBootCaller(const OriginalLegacySwapRequest *request,BootCaller caller) {
@@ -1480,6 +1567,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return true;
         }
         const FlipOutcome o=flip(directSlots[slot].iova,stride,&directSlots[slot]);
+        if(o==FlipOutcome::NeedsReslot) {
+            // Deferred backend startup completed during retry: restart directSlot() + gpuWrote() for UBWC resolution.
+            clearBackendFlip();
+            untake(request);
+            transferred=false;
+            if(canTimerKickNow()){ensurePendingConfirmArmed();kickSwapQueue();}
+            else parkPendingKickIfWork();
+            return true;
+        }
         if(o==FlipOutcome::Submitted) {
             clearBackendFlip();
             noteSlotFlipSubmitted(request,slot,stride);
@@ -1584,20 +1680,43 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     // A provider's failed query is not completion. Poll without blocking the display work loop;
     // a slow GPU leaves the previous frame on screen until completion or family cancellation.
+    const IOMemoryDescriptor *fenceMemory=nullptr;
+    uint64_t fencePhysical=0,fenceMidPhysical=0,fenceLastPhysical=0,fenceBackendGen=0;
+    bool fenceUbwcActive=false,fenceUsedBackend=false;
     bool traceGpuComplete=false;
     bool gpuWrote(const OriginalLegacySwapRequest *request,const DirectSlot *slot=nullptr,E1Snapshot *outE1=nullptr) {
         traceGpuComplete=false;
         if(!outE1)outE1=&pendingE1;
-        if(fenceFor!=request) {
+        uint32_t submitted=0,retired=0,detail[3]={0,0,4};
+        const ActiveDpuBackend b=loadActiveDpuBackend();
+        const bool backendFenceContended=backendActive && b.contended && (slot!=nullptr);
+        const NativeDpuBackendOps *dpuOps=(backendActive && !b.contended && b.ops && b.gen==backendStartedGen)?b.ops:nullptr;
+        const bool useBackendFence=dpuOps && dpuOps->querySurfaceFences && (slot!=nullptr);
+        const IOMemoryDescriptor *curMem=slot?slot->memory:nullptr;
+        const uint64_t curPhys=slot?slot->physical:0;
+        const uint64_t curMid=slot?slot->midPhysical:0;
+        const uint64_t curLast=slot?slot->lastPhysical:0;
+        const bool curUbwc=slot?slot->ubwc.active:false;
+        const uint64_t curGen=useBackendFence?b.gen:0;
+        const bool backingChanged=(fenceFor!=request) || (fenceMemory!=curMem) ||
+                                  (fencePhysical!=curPhys) || (fenceMidPhysical!=curMid) ||
+                                  (fenceLastPhysical!=curLast) || (fenceUbwcActive!=curUbwc) ||
+                                  (!backendFenceContended && ((fenceUsedBackend!=useBackendFence) || (fenceBackendGen!=curGen)));
+        if(backingChanged) {
             disarmFenceWatch();
-            fenceFor=request;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
+            fenceFor=request;
+            fenceMemory=curMem;fencePhysical=curPhys;fenceMidPhysical=curMid;fenceLastPhysical=curLast;
+            fenceUbwcActive=curUbwc;
+            if(!backendFenceContended){fenceUsedBackend=useBackendFence;fenceBackendGen=curGen;}
+            fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
             e1HaveSurf=false;e1SurfTarget[0]=e1SurfTarget[1]=0;e1SurfEpoch=0;
             e1StartUs=e1SurfReadyUs=e1GlobalReadyUs=0;e1Flags=0;
         }
-        uint32_t submitted=0,retired=0,detail[3]={0,0,4};
-        const ActiveDpuBackend b=loadActiveDpuBackend();
-        const NativeDpuBackendOps *dpuOps=(backendActive && b.ops && b.gen==backendStartedGen)?b.ops:nullptr;
-        const bool useBackendFence=dpuOps && dpuOps->querySurfaceFences && (slot!=nullptr);
+        if(backendFenceContended) {
+            if(!fenceSince)fenceSince=mach_absolute_time();
+            if(fenceTimer)fenceTimer->setTimeoutUS(500);
+            return false;
+        }
         // Preserve the CPU-only backend when no GPU fence interface is linked.
         if(!useBackendFence && !&native_adreno_surface_fence && !&native_adreno_both_rings_fences &&
            !&native_adreno_fences_detail && !&native_adreno_fences) {
@@ -1795,7 +1914,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         if(&sheng_display_standby_mmio_ready) {
             const bool ready=sheng_display_standby_mmio_ready();
-            if(!ready)displayAwakeConfirmed=false;
+            displayAwakeConfirmed=ready;
             return ready;
         }
         return !panelPowerOff && !standbyRequested && displayAwakeConfirmed;
@@ -1828,10 +1947,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const int slot=stagedSlot;
         const uint32_t stride=stagedStride;
         if(!waitDisplayAwake()) {
+            clearStaged();
+            failUnshownSwap(request,false);
+            return;
+        }
+        if(backendStartDeferred && displayMmioReady() &&
+           ensureBackendStarted()==BackendStartStatus::Active && !directSlots[slot].ubwc.active) {
+            // Deferred backend startup completed on a pre-startup staged linear slot: re-resolve UBWC + fences.
             untake(request);
             clearStaged();
-            transferred=true;
-            finishTransfer(request,false,mach_absolute_time());
+            transferred=false;
+            kickSwapQueue();
             return;
         }
         if(phase1) {
@@ -1848,6 +1974,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(outcome==FlipOutcome::Busy) {
             // Backend busy (earlier commit unlatched): hold this frame and retry from latchTick(); no linear fallback.
             deferBackendFlip(request,slot,stride);
+            return;
+        }
+        if(outcome==FlipOutcome::NeedsReslot) {
+            untake(request);
+            clearStaged();
+            transferred=false;
+            kickSwapQueue();
             return;
         }
         if(outcome==FlipOutcome::Unsubmitted) {
@@ -1877,10 +2010,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
     }
     void tryStageNext() {
-        if(!gopDirectPipeline || !directOn || !latchRequest || stagedRequest || gpuBypass)return;
+        if(!gopDirectPipeline || !directOn || !latchRequest || stagedRequest)return;
         if(!logicalPM || !bootMapping || !primary)return;
         const OriginalLegacySwapRequest *next=firstUntaken();
-        if(!next || !isValidated(next))return;
+        if(!next || !isValidated(next) || gpuBypassRequest==next)return;
         if(presentNotDue(next))return;
         OSObject *surface=nullptr;
         memcpy(&surface,reinterpret_cast<const unsigned char *>(next)+kRequestSurfaces,sizeof(surface));
@@ -1899,7 +2032,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
            !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
            native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
            !nativeBgra(format,planes))return;
-        if(backendStartDeferred && displayMmioReady())ensureBackendStarted();
+        if(backendStartDeferred && displayMmioReady())(void)ensureBackendStarted();
         const int slot=directSlot(surface,memory);
         if(slot<0 || slot==shownSlot || slot==pendingSlot)return;
         noteSurface(surface,memory);
@@ -1908,6 +2041,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         stagedStride=uint32_t(sourceStride);
         stagedReady=false;
         stagedE1={};
+        publishProtectedScanoutState();
         noteScanTaken(next,directSlots[slot].memory);
         advanceStagedFence();
     }
@@ -1944,6 +2078,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
     }
     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
+    static void wakeFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->consumePendingQueueKick();}
     void recordSlotTimeoutDiagnostics() {
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         periodEst.spanCount=0;
@@ -2172,6 +2307,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         latchUsedBackend=false;latchBackendGen=0;
         shownSlot=pendingSlot;pendingSlot=-1;
         if(pendingStride)shownStride=pendingStride;
+        publishProtectedScanoutState();
         {
             const ActiveDpuBackend b=loadActiveDpuBackend();
             if(backendActive && b.ops && b.ops->scanoutReleased && b.gen==backendStartedGen &&
@@ -2191,10 +2327,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         advanceQueueAfterCompletion(request,retired,true);
     }
     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
-    // Returns true when boot memory is (or already was) the scanned buffer, so the caller may draw it and retire.
-    // Returns false when the backend refused the boot flip for now: the transition is deferred, bound to `request`
-    // and `caller`, and retried from latchTick() without restarting the retry budget; the caller must not write boot
-    // memory or retire its swap until it is kicked again after the boot flip is submitted.
+    // Returns BootTransition::Confirmed when boot memory is (or already was) the confirmed scanned buffer.
+    // Returns BootTransition::Deferred when the boot flip is deferred or awaiting latch confirmation: latchTimer is
+    //   armed and bound to request/caller, and the caller must leave transferred=true and return.
+    // Returns BootTransition::Failed when the boot flip could not be submitted (Unsubmitted or superseded head):
+    //   no timer is armed, and the caller must fail-retire the swap via failUnshownSwap().
     enum class BootTransition : uint8_t { Confirmed, Deferred, Failed };
     BootTransition directToBoot(const OriginalLegacySwapRequest *request=nullptr,BootCaller caller=BootCaller::None) {
         latchCoarseWake=false;
@@ -2371,11 +2508,15 @@ public:
             d->snapshotPin.cancelPendingWork();
             d->directOn=false;
             const bool hadBackend=d->backendActive || d->backendOwned;
+            bool backendStoppedCleanly=true;
             if(d->backendActive) {
-                if(d->displayAwakeConfirmed && d->displayMmioReady()) {
+                backendStoppedCleanly=false;
+                if(d->displayMmioReady()) {
                     const ActiveDpuBackend b=loadActiveDpuBackend();
-                    if(b.ops && b.ops->stop && b.gen==d->backendStartedGen)
+                    if(!b.contended && b.ops && b.ops->stop && b.gen==d->backendStartedGen) {
                         b.ops->stop(b.ops->context);
+                        backendStoppedCleanly=true;
+                    }
                 }
                 d->backendActive=false;
                 d->hasBackendLayout=false;
@@ -2385,7 +2526,7 @@ public:
                 // Backend stop detaches mixers and clears fetch routing; require a fresh boot flip after restart.
                 d->directBoot=false;
             }
-            if(bootConfirmed) {
+            if(bootConfirmed && backendStoppedCleanly) {
                 d->unconfirmedSlotMask=0;
                 d->bootScanoutUncertain=false;
                 d->backendOwned=false;
@@ -2404,6 +2545,7 @@ public:
                 if(!(d->unconfirmedSlotMask&(1u<<k)) && &native_dpu_set_scanout_slot)
                     native_dpu_set_scanout_slot(k,0u);
             }
+            d->publishProtectedScanoutState();
             __atomic_store_n(&gDirectDisplay,nullptr,__ATOMIC_RELEASE);
             d->fenceFor=nullptr;d->fenceTarget=0;d->fenceTarget1=0;d->fenceSince=0;d->fenceCaptured=false;d->fenceSlow=false;d->traceGpuComplete=false;
             d->timedKickDeferred=false;
@@ -2420,6 +2562,8 @@ public:
         if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
+        if(wakeTimer){wakeTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(wakeTimer);OSSafeReleaseNULL(wakeTimer);}
+        gpuBypassRequest=nullptr;
         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         directOn=false;gPanelBlanked=false;
@@ -2455,7 +2599,15 @@ public:
         gopLatch2Stage=(gopVsyncPll && latch2Stage!=0);
         unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
         gopTimedPresent=(tpMode!=0);
-        startVsync();startDirect();return true;
+        startVsync();startDirect();
+        if(!latchTimer && !wakeTimer) {
+            if(IOWorkLoop *loop=getWorkLoop()) {
+                IOTimerEventSource *wt=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::wakeFired);
+                if(wt && loop->addEventSource(wt)==kIOReturnSuccess)wakeTimer=wt;
+                else OSSafeReleaseNULL(wt);
+            }
+        }
+        return true;
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
@@ -2508,23 +2660,15 @@ public:
                 if(&sheng_display_standby_notify)sheng_display_standby_notify(false);
                 // When the non-blocking readiness symbol is absent, restore displayAwakeConfirmed on authorized
                 // PM-on resume so suspended confirmations and parked queue kicks do not spuriously time out.
-                if(!&sheng_display_standby_mmio_ready &&
-                   (!&sheng_system_sleeping || __atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE)==0u)) {
+                if(&sheng_display_standby_mmio_ready) {
+                    (void)displayMmioReady();
+                } else if(!&sheng_system_sleeping || __atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE)==0u) {
                     displayAwakeConfirmed=(!&sheng_display_standby_wait_awake) || sheng_display_standby_wait_awake();
                 }
-            } else if(pendingQueueKick && pendingSwapRequest()) {
-                // A validated blank swap was parked while PM-off: allow it to finish its boot transition on PM-on
-                // (its own completion re-requests standby if gPanelBlanked remains true).
-                OSObject *headSurf=nullptr;
-                memcpy(&headSurf,reinterpret_cast<const unsigned char *>(pendingSwapRequest())+kRequestSurfaces,sizeof(headSurf));
-                if(!headSurf) {
-                    standbyRequested=false;
-                    if(&sheng_display_standby_notify)sheng_display_standby_notify(false);
-                    if(!&sheng_display_standby_mmio_ready &&
-                       (!&sheng_system_sleeping || __atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE)==0u)) {
-                        displayAwakeConfirmed=(!&sheng_display_standby_wait_awake) || sheng_display_standby_wait_awake();
-                    }
-                }
+            } else {
+                // Even if gPanelBlanked is true (parked blank, or blank/non-blank queued behind an active latch),
+                // reconcile standby state through the unified head-resumption policy.
+                (void)prepareHeadForResume();
             }
             resumeSuspendedConfirmation();
         }
@@ -2593,7 +2737,6 @@ public:
         do {
             rekick=false;
             kickOnce();
-            gpuBypass=false;
         } while(rekick && !transferred);
         kicking=false;
     }
@@ -2609,23 +2752,10 @@ public:
             stat(2);return;
         }
         if(!bootCallerResuming && (panelPowerOff || standbyRequested || (pendingQueueKick && !canTimerKickNow()))) {
-            bool allowConsecutiveBlank=false;
-            if(!panelPowerOff && standbyRequested) {
-                if(const OriginalLegacySwapRequest *head=pendingSwapRequest(); head && isValidated(head)) {
-                    OSObject *headSurf=nullptr;
-                    memcpy(&headSurf,reinterpret_cast<const unsigned char *>(head)+kRequestSurfaces,sizeof(headSurf));
-                    if(!headSurf) {
-                        // Consecutive validated blank: if boot DRAM is already black & scanned, fast-complete without waking;
-                        // otherwise initiate authorized wake so the blank can present black and re-request standby.
-                        allowConsecutiveBlank=true;
-                        if(!(directBoot && bootPreFilledBlack)) {
-                            standbyRequested=false;
-                            if(&sheng_display_standby_notify)sheng_display_standby_notify(false);
-                        }
-                    }
-                }
-            }
-            if(!allowConsecutiveBlank) {
+            bool fastBlank=false;
+            const bool canProceed=!panelPowerOff && prepareHeadForResume(&fastBlank,false) &&
+                                  (fastBlank || !pendingQueueKick || canTimerKickNow());
+            if(!canProceed) {
                 parkPendingKickIfWork();
                 stat(2);return;
             }
@@ -2670,9 +2800,8 @@ public:
                     shadowValid=false;
                 }
                 if(!waitDisplayAwake()) {
-                    transferred=true;
                     stat(8);note(8,-1,request);
-                    finishTransfer(request,false,mach_absolute_time());
+                    failUnshownSwap(request,false);
                     return;
                 }
                 const BootTransition bt=directToBoot(request,BootCaller::Blank);
@@ -2704,10 +2833,7 @@ public:
             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
             finishTransfer(request,false,mach_absolute_time());
-            if(gPanelBlanked) {
-                standbyRequested=true;displayAwakeConfirmed=false;
-                if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
-            }
+            reconcileBlankStandbyAfter(request);
             return;
         }
         if(!surface->metaCast("IOSurface"))return;
@@ -2738,6 +2864,7 @@ public:
             native_legacy_is_full_rect(dstRect,width,height) && surfW>=width && surfH>=height;
         // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
         // as the CPU copy (int-093: accepted swaps were GPU-copied under a page that kept drawing).
+        const bool gpuBypass=(gpuBypassRequest==request);
         if(!gpuBypass) {
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
         }
@@ -2766,7 +2893,7 @@ public:
             obsSet(6,format);obsSet(7,planes);
         }
         if(nativeFull && directOn && !half && !gpuBypass && !latchRequest && !backendFlipDeferred && !backendBootConfirmPending) {
-            if(backendStartDeferred && displayMmioReady())ensureBackendStarted();
+            if(backendStartDeferred && displayMmioReady())(void)ensureBackendStarted();
             int slot=directSlot(surface,memory);
             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
             if(slot>=0) {
@@ -2781,11 +2908,11 @@ public:
                     pendingFenceWaitUs = lastFenceWaitUs;
                 }
                 if(!waitDisplayAwake()) {
-                    transferred=true;
-                    finishTransfer(request,false,mach_absolute_time());
+                    failUnshownSwap(request,false);
                     return;
                 }
-                if(backendStartDeferred && displayMmioReady() && ensureBackendStarted() && !directSlots[slot].ubwc.active) {
+                if(backendStartDeferred && displayMmioReady() &&
+                   ensureBackendStarted()==BackendStartStatus::Active && !directSlots[slot].ubwc.active) {
                     const IOMemoryDescriptor *prevMem=directSlots[slot].memory;
                     const uint64_t prevPhys=directSlots[slot].physical;
                     const int reslot=directSlot(surface,memory);
@@ -2802,8 +2929,20 @@ public:
                 noteScanTaken(request,directSlots[slot].memory);
                 native_legacy_swap_stage(1);
                 const FlipOutcome outcome=flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);
+                if(outcome==FlipOutcome::NeedsReslot) {
+                    untake(request);
+                    const int reslot=directSlot(surface,memory);
+                    if(reslot<0){failUnshownSwap(request,canTimerKickNow());return;}
+                    slot=reslot;
+                    if(!gpuWrote(request,&directSlots[slot],&pendingE1)){transferred=true;return;}
+                    noteScanTaken(request,directSlots[slot].memory);
+                    const FlipOutcome o2=flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);
+                    if(o2==FlipOutcome::Busy){deferBackendFlip(request,slot,uint32_t(sourceStride));return;}
+                    if(o2!=FlipOutcome::Submitted){failUnshownSwap(request,canTimerKickNow());return;}
+                    noteSlotFlipSubmitted(request,slot,uint32_t(sourceStride));
+                    return;
+                }
                 if(outcome==FlipOutcome::Busy) {
-                    // Backend busy (earlier commit unlatched): hold this frame and retry from latchTick(); no linear fallback.
                     deferBackendFlip(request,slot,uint32_t(sourceStride));
                     return;
                 }
@@ -2834,8 +2973,7 @@ public:
             shadowValid=false;
         }
         if(!waitDisplayAwake()) {
-            transferred=true;
-            finishTransfer(request,false,mach_absolute_time());
+            failUnshownSwap(request,false);
             return;
         }
         const BootTransition bt=directToBoot(request,BootCaller::Copy);
@@ -2851,6 +2989,7 @@ public:
         bootPreFilledBlack=false;
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
+        if(gpuBypass)gpuBypassRequest=nullptr;
         if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);countFormat(half?7:6);
@@ -2964,7 +3103,7 @@ public:
             finishTransfer(request,true,mach_absolute_time());return;
         }
         native_legacy_gpu_fallback_observed(status);
-        transferred=false;gpuBypass=true;kickSwapQueue();
+        transferred=false;gpuBypassRequest=request;kickSwapQueue();
     }
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
     uint64_t pendingSwapTime;    // no initializer: IOKit objects are zero-allocated
@@ -2980,6 +3119,7 @@ public:
     bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0,bool failed=false) {
         if(!retirementEnabled(force))return false;
         if(!activateOnlyPendingSwap(request))return false;
+        if(gpuBypassRequest==request)gpuBypassRequest=nullptr;
         scanReturnRetired(request);
         stat(11);note(6,-1,request);
         removeValidated(request);
@@ -3048,10 +3188,13 @@ public:
         for(auto &tk:takenSwaps)tk={};
         scanReturn.reset();
         snapshotPin.cancelPendingWork();
-        fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
+        fenceFor=nullptr;fenceMemory=nullptr;fencePhysical=0;fenceMidPhysical=0;fenceLastPhysical=0;fenceBackendGen=0;
+        fenceUbwcActive=false;fenceUsedBackend=false;
+        fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         hasBackendLayout=false;
         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
-        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;bootPreFilledBlack=false;
+        gpuRequest=nullptr;gpuBypassRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;bootPreFilledBlack=false;
+        publishProtectedScanoutState();
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is
         // true. The virtual-machine display answers false, as a display with no timing generator does.
@@ -3574,20 +3717,31 @@ extern "C" IOReturn native_legacy_relbuf_notify(void *display,uint32_t swapID,ui
 extern "C" int native_dpu_register_backend(const NativeDpuBackendOps *ops) {
     if(!nativeDpuBackendOpsValid(ops))return -1;
     const uint64_t seq=lockDpuBackendWriter();
+    const NativeDpuBackendOps *prev=__atomic_load_n(&gDpuBackendOps,__ATOMIC_RELAXED);
+    const bool liveSwap=(prev!=nullptr && prev!=ops &&
+                         __atomic_load_n(&gProtectedSlotMask,__ATOMIC_ACQUIRE)!=0u);
+    if(liveSwap)__atomic_store_n(&gBackendRemovedWhileLive,1u,__ATOMIC_RELEASE);
     __atomic_store_n(&gDpuBackendOps,ops,__ATOMIC_RELEASE);
     __atomic_add_fetch(&gDpuBackendGen,1ull,__ATOMIC_RELEASE);
     unlockDpuBackendWriter(seq);
+    if(!liveSwap && __atomic_load_n(&gBackendRemovedWhileLive,__ATOMIC_ACQUIRE)==0u &&
+       &native_adreno_scanout_released)
+        native_adreno_scanout_released();
     return 0;
 }
-extern "C" void native_adreno_scanout_released(void) __attribute__((weak_import));
 extern "C" void native_dpu_unregister_backend(const NativeDpuBackendOps *ops) {
     const uint64_t seq=lockDpuBackendWriter();
+    bool liveRemoval=false;
     if(__atomic_load_n(&gDpuBackendOps,__ATOMIC_RELAXED)==ops) {
+        liveRemoval=(__atomic_load_n(&gProtectedSlotMask,__ATOMIC_ACQUIRE)!=0u);
+        if(liveRemoval)__atomic_store_n(&gBackendRemovedWhileLive,1u,__ATOMIC_RELEASE);
         __atomic_store_n(&gDpuBackendOps,nullptr,__ATOMIC_RELEASE);
         __atomic_add_fetch(&gDpuBackendGen,1ull,__ATOMIC_RELEASE);
     }
     unlockDpuBackendWriter(seq);
-    if(&native_adreno_scanout_released)native_adreno_scanout_released();
+    if(!liveRemoval && __atomic_load_n(&gBackendRemovedWhileLive,__ATOMIC_ACQUIRE)==0u &&
+       &native_adreno_scanout_released)
+        native_adreno_scanout_released();
 }
 extern "C" const NativeDpuBackendOps *native_dpu_active_backend(void) {
     return loadActiveDpuBackend().ops;
@@ -3596,7 +3750,17 @@ extern "C" const NativeDpuBackendOps *native_dpu_active_backend(void) {
 extern "C" bool native_dpu_scanout_busy(uint64_t surfaceKey) {
     const ActiveDpuBackend b=loadActiveDpuBackend();
     if(b.contended)return true;
-    return (b.ops && b.ops->scanoutBusy)?b.ops->scanoutBusy(b.ops->context,surfaceKey):false;
+    if(b.ops && b.ops->scanoutBusy && b.ops->scanoutBusy(b.ops->context,surfaceKey))return true;
+    const uint32_t mask=__atomic_load_n(&gProtectedSlotMask,__ATOMIC_ACQUIRE);
+    if(mask!=0u && surfaceKey!=0u) {
+        for(unsigned k=0;k<kProtectedScanoutSlots;++k) {
+            if(!(mask&(1u<<k)))continue;
+            if(__atomic_load_n(&gProtectedSlotAnchor[k],__ATOMIC_ACQUIRE)==surfaceKey ||
+               __atomic_load_n(&gProtectedSlotPhysical[k],__ATOMIC_ACQUIRE)==surfaceKey)
+                return true;
+        }
+    }
+    return __atomic_load_n(&gBackendRemovedWhileLive,__ATOMIC_ACQUIRE)!=0u;
 }
 extern "C" bool native_adreno_scanout_busy(uint64_t surfaceKey) {
     return native_dpu_scanout_busy(surfaceKey);

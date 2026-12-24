@@ -89,13 +89,22 @@ struct Timer {
     void cancelTimeout() { delay = 0; }
 };
 
-struct ActiveDpuBackend { const NativeDpuBackendOps *ops; uint64_t gen; };
-static inline ActiveDpuBackend loadActiveDpuBackend() { return {__atomic_load_n(&gDpuBackendOps, __ATOMIC_ACQUIRE), 0}; }
+struct ActiveDpuBackend { const NativeDpuBackendOps *ops; uint64_t gen; bool contended; };
+static bool gBackendContended = false;
+static uint64_t gBackendGen = 1;
+static inline ActiveDpuBackend loadActiveDpuBackend() {
+    if (gBackendContended) return {nullptr, 0, true};
+    return {__atomic_load_n(&gDpuBackendOps, __ATOMIC_ACQUIRE), gBackendGen, false};
+}
 struct Display {
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t used, physical, midPhysical, lastPhysical; };
+    struct UbwcInfo { bool active = false; };
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t used, physical, midPhysical, lastPhysical; UbwcInfo ubwc; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
-    const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
+    const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *gpuBypassRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
+    const IOMemoryDescriptor *fenceMemory = nullptr;
+    uint64_t fencePhysical = 0, fenceMidPhysical = 0, fenceLastPhysical = 0, fenceBackendGen = 0;
+    bool fenceUbwcActive = false, fenceUsedBackend = false;
     uint64_t validatedAt[8] = {}, validatedAtMach[8] = {}, traceRequestIds[8] = {};
     uint32_t fenceTarget = 0, fenceTarget1 = 0, lastFenceWaitUs = 0;
     uint64_t fenceSince = 0, vsyncPllAnchor = 0, measuredPeriod = 0, lastConfirmedLatchAbs = 0, pendingSwapTime = 0;
@@ -119,6 +128,7 @@ struct Display {
     void disarmFenceWatch() { fenceWatchArmed = false; }
     void clearStaged() {}
     void cancelBackendCommit() {}
+    void publishProtectedScanoutState() const {}
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
     void stat(unsigned) {}
     void note(unsigned event, int, const OriginalLegacySwapRequest *) { if (event == 2) ++waits; if (event == 3) ++passed; }
@@ -162,7 +172,45 @@ int main() {
     query(true, 170, 169); assert(!d.gpuWrote(&a));
     query(true, 171, 170); assert(d.gpuWrote(&a));
     queryLegacy = nullptr; assert(d.gpuWrote(&b) && !d.traceGpuComplete && lastReason == 0);
-    std::puts("PASS: actual display methods (single-ring, dual-ring both_rings_fences, cancellation, CPU-only fallback)");
+    // B2 + M3: Backing-keyed producer fence invalidation (pending linear -> UBWC companion switch on same request)
+    {
+        struct FenceTimeline { uint32_t linSub = 10, linRet = 5, ubwcSub = 20, ubwcRet = 12; } tl;
+        auto qf = [](void *ctx, const native_dpu::SurfaceKey *keys, uint32_t count, uint32_t *sub, uint32_t *ret, uint32_t *st) -> bool {
+            assert(count == 1 && keys);
+            auto *t = static_cast<FenceTimeline *>(ctx);
+            if (keys[0].first == 0x2000ull) { *sub = t->ubwcSub; *ret = t->ubwcRet; }
+            else { *sub = t->linSub; *ret = t->linRet; }
+            *st = 0;
+            return true;
+        };
+        NativeDpuBackendOps ops = {};
+        ops.abiVersion = native_dpu::kBackendAbiVersion;
+        ops.structSize = sizeof(ops);
+        ops.context = &tl;
+        ops.querySurfaceFences = qf;
+        __atomic_store_n(&gDpuBackendOps, &ops, __ATOMIC_RELEASE);
+        d.backendActive = true; d.backendStartedGen = gBackendGen;
+        IOMemoryDescriptor mLin, mUbwc;
+        Display::DirectSlot sLin = {nullptr, &mLin, 0x1000u, 1, 0x1000ull, 0x1000ull, 0x1000ull, {false}};
+        Display::DirectSlot sUbwc = {nullptr, &mUbwc, 0x2000u, 2, 0x2000ull, 0x2000ull, 0x2000ull, {true}};
+        OriginalLegacySwapRequest rUbwc;
+        // 1. Linear fence initially pending (target 10, retired 5)
+        assert(!d.gpuWrote(&rUbwc, &sLin) && d.fenceCaptured && d.fenceTarget == 10);
+        // 2. Linear retires (10 >= 10), but slot remaps to UBWC companion whose fence is still pending (20 vs 12)
+        tl.linRet = 10;
+        assert(!d.gpuWrote(&rUbwc, &sUbwc));
+        assert(d.fenceTarget == 20 && d.fencePhysical == 0x2000ull && d.fenceUbwcActive);
+        // 3. Contended backend snapshot must NOT downgrade to absent/ready
+        gBackendContended = true;
+        assert(!d.gpuWrote(&rUbwc, &sUbwc));
+        gBackendContended = false;
+        // 4. UBWC companion fence retires -> now ready!
+        tl.ubwcRet = 20;
+        assert(d.gpuWrote(&rUbwc, &sUbwc) && d.traceGpuComplete);
+        __atomic_store_n(&gDpuBackendOps, nullptr, __ATOMIC_RELEASE);
+        d.backendActive = false;
+    }
+    std::puts("PASS: actual display methods (single-ring, dual-ring both_rings_fences, B2/M3 backing-keyed UBWC fence, cancellation, CPU-only fallback)");
 }
 '''
 

@@ -30,9 +30,9 @@ if 'extern "C" void sheng_display_standby_wait_awake' in text:
 if 'if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();' in text:
     raise SystemExit('FAIL: NativeLegacyDisplay.cpp ignores sheng_display_standby_wait_awake return value')
 for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            const int prevPendingSlot=d->pendingSlot;\n            const int prevShownSlot=d->shownSlot;\n            if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot();',
-             '                if(!waitDisplayAwake()) {\n                    transferred=true;\n                    stat(8);note(8,-1,request);\n                    finishTransfer(request,false,mach_absolute_time());\n                    return;\n                }\n                const BootTransition bt=directToBoot(request,BootCaller::Blank);',
-             '                if(!waitDisplayAwake()) {\n                    transferred=true;\n                    finishTransfer(request,false,mach_absolute_time());\n                    return;\n                }\n                if(backendStartDeferred && displayMmioReady() && ensureBackendStarted() && !directSlots[slot].ubwc.active) {',
-             '        if(!waitDisplayAwake()) {\n            transferred=true;\n            finishTransfer(request,false,mach_absolute_time());\n            return;\n        }\n        const BootTransition bt=directToBoot(request,BootCaller::Copy);'):
+             '                if(!waitDisplayAwake()) {\n                    stat(8);note(8,-1,request);\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                const BootTransition bt=directToBoot(request,BootCaller::Blank);',
+             '                if(!waitDisplayAwake()) {\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                if(backendStartDeferred && displayMmioReady() &&\n                   ensureBackendStarted()==BackendStartStatus::Active && !directSlots[slot].ubwc.active) {',
+             '        if(!waitDisplayAwake()) {\n            failUnshownSwap(request,false);\n            return;\n        }\n        const BootTransition bt=directToBoot(request,BootCaller::Copy);'):
     if site not in text:
         raise SystemExit(f'FAIL: missing guarded DPU MMIO site: {site!r}')
 
@@ -241,7 +241,8 @@ struct Display {
     uint32_t dispW = 3048, dispH = 2032;
     IOMemoryMap *bootMapping = nullptr;
     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
-    bool primary = true, logicalPM = true, transferred = false, gpuBypass = false, gpuRetired = false;
+    bool primary = true, logicalPM = true, transferred = false, gpuRetired = false;
+    const OriginalLegacySwapRequest *gpuBypassRequest = nullptr;
     bool timedKickDeferred = false;
     bool directOn = true, directBoot = false, gopDirectPipeline = true, phase1 = false;
     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
@@ -302,13 +303,17 @@ struct Display {
     bool canTimerKickNow() { return !panelPowerOff && !standbyRequested; }
     void ensurePendingConfirmArmed() {}
     void parkPendingKickIfWork() { pendingQueueKick = (stagedRequest || pendingSwapRequest()); }
-    bool ensureBackendStarted() { backendStartDeferred = false; return true; }
+    enum class FlipOutcome : uint8_t { Submitted, Busy, Unsubmitted, NeedsReslot };
+    enum class BackendStartStatus : uint8_t { Active, Contended, Absent, NotReady, Failed };
+    enum class BootCaller : uint8_t { None, Blank, Copy };
+    enum class BootTransition : uint8_t { Confirmed, Deferred, Failed };
+    BackendStartStatus ensureBackendStarted() { backendStartDeferred = false; return BackendStartStatus::Active; }
     unsigned resumeCalls = 0;
     void resumeSuspendedConfirmation() { ++resumeCalls; }
     bool panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = true, bootCallerResuming = false;
-    enum class FlipOutcome : uint8_t { Submitted, Busy, Unsubmitted };
-    enum class BootCaller : uint8_t { None, Blank, Copy };
-    enum class BootTransition : uint8_t { Confirmed, Deferred, Failed };
+    void publishProtectedScanoutState() const {}
+    bool prepareHeadForResume(bool *fastBlank = nullptr, bool = true) { if (fastBlank) *fastBlank = false; return !panelPowerOff; }
+    void reconcileBlankStandbyAfter(const OriginalLegacySwapRequest *) { if (gPanelBlanked) { standbyRequested = true; displayAwakeConfirmed = false; } }
     FlipOutcome flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; return FlipOutcome::Submitted; }
     void noteSlotFlipSubmitted(const OriginalLegacySwapRequest *request, int slot, uint32_t) { directBoot = false; native_noop(request, slot); pendingSlot = slot; latchRequest = request; transferred = true; armLatchTimer(true); }
     void failUnshownSwap(const OriginalLegacySwapRequest *request, bool = true) { untake(request); finishTransfer(request, true, 0); }
