@@ -115,6 +115,7 @@ struct Display {
     unsigned waits = 0, passed = 0;
     void disarmFenceWatch() { fenceWatchArmed = false; }
     void clearStaged() {}
+    void clearBackendFlip() {}
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
     void stat(unsigned) {}
     void note(unsigned event, int, const OriginalLegacySwapRequest *) { if (event == 2) ++waits; if (event == 3) ++passed; }

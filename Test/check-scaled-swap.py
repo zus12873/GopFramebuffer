@@ -295,7 +295,9 @@ struct Display {
         ++gC.gpuWroteCalls;
         return gC.gpuReady;
     }
-    void flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; }
+    bool backendFlipDeferred = false;
+    bool flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; return true; }
+    void deferBackendFlip(const OriginalLegacySwapRequest *, int, uint32_t) { backendFlipDeferred = true; transferred = true; }
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }
