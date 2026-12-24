@@ -105,6 +105,7 @@ PREFIX = r'''#include "NativeDpuBackend.h"
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #define NATIVE_LEGACY_MACOS 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
@@ -325,7 +326,17 @@ static bool bkQueryFences(void *ctx, const native_dpu::SurfaceKey *, uint32_t, u
 }
 static NativeDpuBackendOps gOps = {}, gOps2 = {};
 static const NativeDpuBackendOps *gDpuBackendOps = nullptr;
-static bool native_dpu_ubwc_companion_matches(uint64_t, const void *, bool) { return true; }
+static std::unordered_map<uint64_t, const void *> gUbwcCompanions;
+static bool native_dpu_ubwc_companion_matches(uint64_t anchor, const void *comp, bool cur_active) {
+    auto it = gUbwcCompanions.find(anchor);
+    if (it == gUbwcCompanions.end()) {
+        // No registered companion: absence verified for inactive queries; active UBWC without a
+        // modeled registry entry remains compatible for host tests that omit companion setup.
+        return cur_active ? true : (comp == nullptr);
+    }
+    if (!cur_active) return false; // companion exists but caller claims inactive/absent
+    return comp == it->second;
+}
 static volatile uint64_t gDpuBackendGen = 1;
 static volatile uint64_t gDpuBackendSeq = 0;
 static constexpr unsigned kProtectedScanoutSlots = 4;
@@ -423,6 +434,11 @@ struct Display {
     uint32_t fenceTarget = 0, fenceTarget1 = 0;
     uint64_t fenceSince = 0;
     bool fenceCaptured = false, fenceSlow = false, traceGpuComplete = false;
+    bool e1HaveSurf = false;
+    uint32_t e1SurfTarget[2] = {};
+    uint32_t e1SurfEpoch = 0;
+    uint64_t e1StartUs = 0, e1SurfReadyUs = 0, e1GlobalReadyUs = 0;
+    uint16_t e1Flags = 0;
     uint64_t gpuTraceRequest = 0, gpuLength = 0;
     bool stagedReady = false;
     struct E1Snapshot { bool valid; uint32_t globalTarget,surfTarget[2]; uint64_t startUs,surfReadyUs,globalReadyUs; uint16_t flags; } pendingE1 = {}, stagedE1 = {};
@@ -490,17 +506,35 @@ struct Display {
         return slotForSurface;
     }
     bool gpuReady = true;
-    bool gpuWrote(const OriginalLegacySwapRequest *req, const DirectSlot *slot, E1Snapshot *) {
+    uint64_t lastFencePhys = 0;
+    bool gpuWrote(const OriginalLegacySwapRequest *req, const DirectSlot *slot, E1Snapshot *,
+                  IOMemoryDescriptor *cpuSource = nullptr) {
         ++gpuWroteCalls;
         const ActiveDpuBackend b = loadActiveDpuBackend();
-        const NativeDpuBackendOps *dpuOps = (backendActive && b.ops && b.gen == backendStartedGen) ? b.ops : nullptr;
-        if (dpuOps && dpuOps->querySurfaceFences && slot) {
-            native_dpu::SurfaceKey key = {slot->physical, slot->midPhysical, slot->lastPhysical, slot->iova, slot->pages, 0u};
+        const NativeDpuBackendOps *dpuOps = (backendActive && !b.contended && b.ops && b.gen == backendStartedGen) ? b.ops : nullptr;
+        // R11-B5 / M1: Fence the CPU-readable descriptor when provided; still query backend
+        // fences when directSlot() returned -1 but cpuSource is set.
+        const uint64_t fencePhys = cpuSource ? reinterpret_cast<uint64_t>(cpuSource)
+            : (slot ? (slot->compMemory ? reinterpret_cast<uint64_t>(slot->compMemory)
+                                       : slot->physical) : 0ull);
+        lastFencePhys = fencePhys;
+        if (dpuOps && dpuOps->querySurfaceFences && (slot || cpuSource)) {
+            native_dpu::SurfaceKey key = {
+                cpuSource ? reinterpret_cast<uint64_t>(cpuSource) : slot->physical,
+                slot ? slot->midPhysical : 0ull,
+                slot ? slot->lastPhysical : 0ull,
+                slot ? slot->iova : 0u,
+                slot ? slot->pages : 1u, 0u};
             uint32_t sub = 0, ret = 0, st = 0;
             dpuOps->querySurfaceFences(dpuOps->context, &key, 1u, &sub, &ret, &st);
+            // Honor the backend query answer instead of ignoring it (R11-M1).
+            if (!gpuReady) { fenceFor = req; return false; }
+            if (ret < sub) { fenceFor = req; return false; }
+        } else if (!gpuReady) {
+            fenceFor = req; return false;
         }
-        fenceFor = gpuReady ? nullptr : req;
-        return gpuReady;
+        fenceFor = nullptr;
+        return true;
     }
     void armLatchTimer(bool) { ++timer.arms; timer.lastUs = 150; }
     void disarmFenceWatch() { fenceWatchArmed = false; }
@@ -583,6 +617,7 @@ static void resetEnv(Display &d, bool withBackend = true) {
     __atomic_store_n(&gPendingSubmitPhysical, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&gRetiringKeyCount, 0u, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < kRetiringScanoutKeys; ++i) __atomic_store_n(&gRetiringKeys[i], 0ull, __ATOMIC_RELEASE);
+    gUbwcCompanions.clear();
     std::memset(native_legacy_direct, 0, sizeof(native_legacy_direct));
     for (auto &v : native_legacy_scan_return) v = 0;
     gSurfaceFormat = 0x42475241u; gSurfaceStride = 400;
@@ -1840,21 +1875,17 @@ static void testRound9Regressions() {
     assert(!d.backendFlipDeferred && (__atomic_load_n(&gProtectedSlotMask, __ATOMIC_ACQUIRE) & (1u << 2)) == 0);
     assert(!native_dpu_scanout_busy(0x64000000ull));
 
-    // R9-I2 + R9-I4: Concurrent unregister during present() refusal cleans up speculative retiring keys
-    // when no confirmed slots exist (gProtectedSlotMask == 0).
+    // R9-I2 + R9-I4 + R11-B1/M1: Concurrent unregister during present() refusal — wait until
+    // the production unregister path holds the writer (odd seq) before refusing.
     resetEnv(d, false);
     static NativeDpuBackendOps unregOps = {};
-    static std::atomic<bool> unregStarted{false};
     static std::thread *unregThread = nullptr;
     unregOps = gOps;
-    unregStarted.store(false, std::memory_order_release);
     unregOps.present = [](void *, const native_dpu::LayerDesc *, uint32_t, bool, uint64_t *) -> bool {
-        unregThread = new std::thread([]() {
-            unregStarted.store(true, std::memory_order_release);
-            native_dpu_unregister_backend(&unregOps);
-        });
-        while (!unregStarted.load(std::memory_order_acquire)) std::this_thread::yield();
-        return false; // refuses submission while concurrent unregister drains gSubmitInFlight!
+        unregThread = new std::thread([]() { native_dpu_unregister_backend(&unregOps); });
+        while ((__atomic_load_n(&gDpuBackendSeq, __ATOMIC_ACQUIRE) & 1ull) == 0ull)
+            std::this_thread::yield(); // writer held inside unregister's drain
+        return false;
     };
     assert(native_dpu_register_backend(&unregOps) == 0);
     d.backendActive = true; d.backendStartedGen = __atomic_load_n(&gDpuBackendGen, __ATOMIC_ACQUIRE);
@@ -1944,25 +1975,36 @@ static void testRound10Regressions() {
     assert(__atomic_load_n(&gPendingSubmitActive, __ATOMIC_ACQUIRE) != 0u); // continuously held!
     assert(__atomic_load_n(&gScanoutReleasedCalls, __ATOMIC_RELAXED) == relBeforeB5); // zero premature wake!
 
-    // R10-I2: Existing shown frame A + refused speculative frame B during unregister removes ONLY B's retiring key
+    // R10-I2 + R11-B1/M1: Non-empty retiring set + concurrent unregister writer drain + refuse.
+    // Pre-seed retiring keys under the retiring seqlock (production capture path), then refuse
+    // only after unregister holds the backend writer — must not deadlock; B cleaned, A protected.
     resetEnv(d, true);
     d.directSlots[0].anchorPhysical = 0x72000000ull; d.directSlots[0].physical = 0x72000000ull;
     d.directSlots[1].anchorPhysical = 0x73000000ull; d.directSlots[1].physical = 0x73000000ull;
     d.shownSlot = 0; d.pendingSlot = -1; d.stagedSlot = -1;
     d.publishProtectedScanoutState();
-    static NativeDpuBackendOps refuseOps = {};
-    refuseOps = gOps;
-    refuseOps.present = [](void *, const native_dpu::LayerDesc *, uint32_t, bool, uint64_t *) -> bool {
-        // Simulate concurrent unregister capturing both A (shown) and speculative B:
+    {
+        const uint64_t rseq = lockRetiringKeys();
         __atomic_store_n(&gRetiringKeys[0], 0x72000000ull, __ATOMIC_RELEASE);
         __atomic_store_n(&gRetiringKeys[1], 0x73000000ull, __ATOMIC_RELEASE);
         __atomic_store_n(&gRetiringKeyCount, 2u, __ATOMIC_RELEASE);
-        return false; // B refused!
+        unlockRetiringKeys(rseq);
+    }
+    static NativeDpuBackendOps refuseOps = {};
+    static std::thread *refuseUnregThread = nullptr;
+    refuseOps = gOps;
+    refuseOps.present = [](void *, const native_dpu::LayerDesc *, uint32_t, bool, uint64_t *) -> bool {
+        refuseUnregThread = new std::thread([]() { native_dpu_unregister_backend(&refuseOps); });
+        while ((__atomic_load_n(&gDpuBackendSeq, __ATOMIC_ACQUIRE) & 1ull) == 0ull)
+            std::this_thread::yield();
+        return false;
     };
     assert(native_dpu_register_backend(&refuseOps) == 0);
     d.backendActive = true; d.backendStartedGen = __atomic_load_n(&gDpuBackendGen, __ATOMIC_ACQUIRE);
     d.directSlots[1].mappedBackendGen = d.backendStartedGen;
+    d.directSlots[1].mappedActivationSeq = d.backendActivationSeq = 1;
     assert(d.flip(0x20000000u, 400, &d.directSlots[1]) == Display::FlipOutcome::Busy);
+    refuseUnregThread->join(); delete refuseUnregThread; refuseUnregThread = nullptr;
     assert(native_dpu_scanout_busy(0x72000000ull));  // A still protected!
     assert(!native_dpu_scanout_busy(0x73000000ull)); // B's speculative key cleaned up!
 
@@ -1986,7 +2028,47 @@ static void testRound10Regressions() {
     d.kickSwapQueue();
     assert(d.transferred && d.directSlotCalls == 1 && gB.fenceQueryCalls >= 1 && gCopyCalls == 0);
 
-    std::puts("PASS Round 10 regressions (B1-B2, B5, I2-I3, I5, R9-B3/I7)");
+    // R11-B3: Deferred fence timeout clears fence identity so request-address reuse cannot inherit targets.
+    resetEnv(d, true);
+    OriginalLegacySwapRequest rB3; setupSwap(rB3, &gSurf, 1103);
+    d.queue = {&rB3}; d.validate(&rB3);
+    d.backendFlipDeferred = true; d.backendFlipBoot = false; d.backendFlipRequest = &rB3;
+    d.backendFlipSlot = 1; d.backendFlipStride = 400; d.backendFlipSince = gNow;
+    d.fenceFor = &rB3; d.fenceTarget = 10; d.fenceCaptured = true; d.fenceMemory = &gMem;
+    gNow += 60000000ull;
+    d.latchTick();
+    assert(d.fenceFor == nullptr && d.fenceTarget == 0 && !d.fenceCaptured && d.fenceMemory == nullptr);
+
+    // R11-B5: CPU fallback with companion slot fences the original memory, not the companion.
+    resetEnv(d, true);
+    d.ensureBackendStarted();
+    d.directOn = true; d.directBoot = true; d.gpuBypassNext = true; d.gpuReady = true;
+    d.slotForSurface = 1;
+    static IOMemoryDescriptor companionSentinel;
+    d.directSlots[1].compMemory = &companionSentinel;
+    d.directSlots[1].physical = 0xC0A00000ull;
+    d.directSlots[1].memory = &gMem;
+    d.directSlots[1].surface = &gSurf;
+    OriginalLegacySwapRequest rB5; setupSwap(rB5, &gSurf, 1105);
+    d.queue = {&rB5}; d.validate(&rB5);
+    const unsigned fqBefore = gB.fenceQueryCalls;
+    d.kickSwapQueue();
+    assert(d.gpuWroteCalls >= 1 && gB.fenceQueryCalls > fqBefore);
+    assert(d.lastFencePhys == reinterpret_cast<uint64_t>(&gMem)); // fenced CPU source, not companion
+
+    // R11-B5: directSlot()==-1 still queries backend fences via cpuSource.
+    resetEnv(d, true);
+    d.ensureBackendStarted();
+    d.directOn = true; d.directBoot = true; d.gpuBypassNext = true; d.gpuReady = false;
+    d.failSecondDirectSlot = true; d.directSlotCalls = 1; // next directSlot returns -1
+    OriginalLegacySwapRequest rB5b; setupSwap(rB5b, &gSurf, 1106);
+    d.queue = {&rB5b}; d.validate(&rB5b);
+    const unsigned fq0 = gB.fenceQueryCalls;
+    d.kickSwapQueue();
+    assert(d.gpuWroteCalls >= 1 && gB.fenceQueryCalls > fq0);
+    assert(d.transferred && gCopyCalls == 0);
+
+    std::puts("PASS Round 10+11 regressions (B1-B5, I1-I6, M1)");
 }
 
 int main() {

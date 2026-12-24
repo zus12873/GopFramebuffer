@@ -26,7 +26,17 @@ harness = r'''
 
 struct OriginalLegacySwapRequest {};
 struct OSObject {};
-struct IOMemoryDescriptor { uint64_t len = 4096; uint64_t getLength() const { return len; } };
+using IOByteCount = uint64_t;
+static constexpr unsigned kIOMemoryMapperNone = 0;
+struct IOMemoryDescriptor {
+    uint64_t len = 4096;
+    uint64_t physBase = 0x1000;
+    uint64_t getLength() const { return len; }
+    uint64_t getPhysicalSegment(IOByteCount offset, IOByteCount *length, unsigned) const {
+        if (length) *length = (offset < len) ? (len - offset) : 0;
+        return physBase + offset;
+    }
+};
 static uint64_t clockNow = 1000000;
 static uint64_t mach_absolute_time() { return clockNow; }
 static void absolutetime_to_nanoseconds(uint64_t time, uint64_t *out) { *out = time; }

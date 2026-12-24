@@ -300,7 +300,7 @@ struct Display {
         directSlots[1] = {s, m, 0x10000000U, 0x10000000ULL, {}};
         return 1;
     }
-    bool gpuWrote(const OriginalLegacySwapRequest *, const DirectSlot *, E1Snapshot *) {
+    bool gpuWrote(const OriginalLegacySwapRequest *, const DirectSlot *, E1Snapshot *, IOMemoryDescriptor * = nullptr) {
         ++gC.gpuWroteCalls;
         return gC.gpuReady;
     }
