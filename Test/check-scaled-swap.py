@@ -20,7 +20,7 @@ for marker in (
     'native_legacy_is_full_rect(',
     'extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));',
     'if(!waitDisplayAwake()) {',
-    'if(d->waitDisplayAwake())d->directToBoot();',
+    'if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot();',
 ):
     if marker not in text:
         raise SystemExit(f'FAIL: NativeLegacyDisplay.cpp missing expected anchor: {marker!r}')
@@ -29,10 +29,10 @@ if 'extern "C" void sheng_display_standby_wait_awake' in text:
     raise SystemExit('FAIL: sheng_display_standby_wait_awake must return bool, not void')
 if 'if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();' in text:
     raise SystemExit('FAIL: NativeLegacyDisplay.cpp ignores sheng_display_standby_wait_awake return value')
-for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            if(d->waitDisplayAwake())d->directToBoot();',
+for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            const int prevPendingSlot=d->pendingSlot;\n            const int prevShownSlot=d->shownSlot;\n            if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot();',
              '            if(!waitDisplayAwake()) {\n                transferred=true;\n                stat(8);note(8,-1,request);\n                finishTransfer(request,false,mach_absolute_time());\n                return;\n            }\n            if(!directToBoot(request,BootCaller::Blank)) {',
              '                if(!waitDisplayAwake()) {\n                    transferred=true;\n                    finishTransfer(request,false,mach_absolute_time());\n                    return;\n                }\n                noteScanTaken(request,directSlots[slot].memory);',
-             '        if(snapshotPin.deferFallbackKickIfActive())return;\n        if(!waitDisplayAwake()) {\n            transferred=true;\n            finishTransfer(request,false,mach_absolute_time());\n            return;\n        }\n        if(!directToBoot(request,BootCaller::Copy)) {'):
+             '        if(!waitDisplayAwake()) {\n            transferred=true;\n            finishTransfer(request,false,mach_absolute_time());\n            return;\n        }\n        if(!directToBoot(request,BootCaller::Copy)) {'):
     if site not in text:
         raise SystemExit(f'FAIL: missing guarded DPU MMIO site: {site!r}')
 
@@ -297,7 +297,7 @@ struct Display {
         ++gC.gpuWroteCalls;
         return gC.gpuReady;
     }
-    bool backendFlipDeferred = false, backendFlipBoot = false, backendBootConfirmPending = false;
+    bool backendFlipDeferred = false, backendFlipBoot = false, backendBootConfirmPending = false, bootPreFilledBlack = false;
     void resumeSuspendedConfirmation() {}
     bool panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = true, bootCallerResuming = false;
     enum class FlipOutcome : uint8_t { Submitted, Busy, Unsubmitted };

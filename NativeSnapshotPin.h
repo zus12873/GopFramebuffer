@@ -14,6 +14,7 @@ struct SnapshotPin {
     const void *deferredRequest = nullptr;
     uint64_t deferredTime = 0;
     bool deferredFailed = false;
+    bool deferredAllowKick = true;
     bool kickDeferred = false;
 
     bool active() const { return slot >= 0; }
@@ -29,6 +30,7 @@ struct SnapshotPin {
         deferredRequest = nullptr;
         deferredTime = 0;
         deferredFailed = false;
+        deferredAllowKick = true;
         kickDeferred = false;
         return true;
     }
@@ -37,7 +39,7 @@ struct SnapshotPin {
     // Returns true if retiring `request` would hand `pinnedPage` back to Core Animation and must wait for end().
     bool deferRetireIfNeeded(const void *request, uint64_t confirmedTime,
                              int prevShown, int newShown, const void *wouldReturnPage,
-                             bool failed = false)
+                             bool failed = false, bool allowKick = true)
     {
         if (slot < 0 || !request)
             return false;
@@ -48,6 +50,7 @@ struct SnapshotPin {
         deferredRequest = request;
         deferredTime = confirmedTime;
         deferredFailed = failed;
+        deferredAllowKick = allowKick;
         return true;
     }
 
@@ -67,6 +70,7 @@ struct SnapshotPin {
         deferredRequest = nullptr;
         deferredTime = 0;
         deferredFailed = false;
+        deferredAllowKick = true;
         kickDeferred = false;
     }
 
@@ -74,6 +78,7 @@ struct SnapshotPin {
         const void *retireRequest = nullptr;
         uint64_t retireTime = 0;
         bool retireFailed = false;
+        bool retireAllowKick = true;
         bool rekick = false;
     };
 
@@ -83,12 +88,14 @@ struct SnapshotPin {
         r.retireRequest = deferredRequest;
         r.retireTime = deferredTime;
         r.retireFailed = deferredFailed;
+        r.retireAllowKick = deferredAllowKick;
         r.rekick = kickDeferred;
         slot = -1;
         pinnedPage = nullptr;
         deferredRequest = nullptr;
         deferredTime = 0;
         deferredFailed = false;
+        deferredAllowKick = true;
         kickDeferred = false;
         return r;
     }

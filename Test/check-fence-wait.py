@@ -89,6 +89,8 @@ struct Timer {
     void cancelTimeout() { delay = 0; }
 };
 
+struct ActiveDpuBackend { const NativeDpuBackendOps *ops; uint64_t gen; };
+static inline ActiveDpuBackend loadActiveDpuBackend() { return {__atomic_load_n(&gDpuBackendOps, __ATOMIC_ACQUIRE), 0}; }
 struct Display {
     struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t used, physical, midPhysical, lastPhysical; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
@@ -100,7 +102,8 @@ struct Display {
     int pendingSlot = -1;
     bool fenceCaptured = false, fenceSlow = false, traceGpuComplete = false, gpuRetired = false, transferred = false;
     bool gopSurfaceFence = false, gopFenceIrq = false, e1HaveSurf = false, fenceWatchArmed = false;
-    bool phase1 = false, latchCoarseWake = false, timedKickDeferred = false, hasBackendLayout = false;
+    bool phase1 = false, latchCoarseWake = false, timedKickDeferred = false, hasBackendLayout = false, backendActive = false, bootPreFilledBlack = false;
+    uint64_t backendStartedGen = 0;
     uint32_t e1SurfTarget[2] = {0, 0}, e1SurfEpoch = 0;
     uint64_t e1StartUs = 0, e1SurfReadyUs = 0, e1GlobalReadyUs = 0;
     uint16_t e1Flags = 0;
