@@ -20,7 +20,7 @@ for marker in (
     'native_legacy_is_full_rect(',
     'extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));',
     'if(!waitDisplayAwake()) {',
-    'if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot();',
+    'if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot(nullptr,BootCaller::Teardown);',
 ):
     if marker not in text:
         raise SystemExit(f'FAIL: NativeLegacyDisplay.cpp missing expected anchor: {marker!r}')
@@ -29,7 +29,7 @@ if 'extern "C" void sheng_display_standby_wait_awake' in text:
     raise SystemExit('FAIL: sheng_display_standby_wait_awake must return bool, not void')
 if 'if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();' in text:
     raise SystemExit('FAIL: NativeLegacyDisplay.cpp ignores sheng_display_standby_wait_awake return value')
-for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            const int prevPendingSlot=d->pendingSlot;\n            const int prevShownSlot=d->shownSlot;\n            if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot();',
+for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            const int prevPendingSlot=d->pendingSlot;\n            const int prevShownSlot=d->shownSlot;\n            if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot(nullptr,BootCaller::Teardown);',
              '                if(!waitDisplayAwake()) {\n                    stat(8);note(8,-1,request);\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                const BootTransition bt=directToBoot(request,BootCaller::Blank);',
              '                if(!waitDisplayAwake()) {\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                if(backendStartDeferred && displayMmioReady() &&\n                   ensureBackendStarted()==BackendStartStatus::Active && !directSlots[slot].ubwc.active) {',
              '        if(!waitDisplayAwake()) {\n            failUnshownSwap(request,false);\n            return;\n        }\n        if(reslotBudgetExpired(request)){failUnshownSwap(request,canTimerKickNow());return;}\n        const BootTransition bt=directToBoot(request,BootCaller::Copy);'):
@@ -47,6 +47,9 @@ def extract_method(start_marker, end_marker):
 
 validate_method = extract_method('    bool validateSwap(', '    // The original slot-188 caller')
 stage_method = extract_method('    void tryStageNext() {', '    void armLatchTimer(')
+refresh_method = extract_method('    void refreshFrameBackend() {', '\n    }\n') + '\n    }'
+boot_guard = extract_method('static uint64_t gScanoutSubmission=', 'static volatile uint64_t gPendingSubmitAnchor=')
+boot_method = extract_method('    bool beginBootWrite(', '    bool requestIsBlank(')
 kick_method = extract_method('    void kickOnce() {', '    // The GPU client reported')
 retire_en_method = extract_method('    bool retirementEnabled(', '    bool retireSwap(')
 finish_method = extract_method('    void finishTransfer(', '#if defined(NATIVE_LEGACY_CANCEL_SWAPS)')
@@ -239,7 +242,10 @@ static uint64_t obsGet(unsigned) { return 0; }
 static void obsInc(unsigned, uint64_t = 1) {}
 static void obsSet(unsigned, uint64_t) {}
 
+''' + boot_guard + r'''
 struct Display {
+    uint64_t displayId = 1;
+    void clearStaged() { stagedSlot = -1; stagedRequest = nullptr; }
     uint32_t dispW = 3048, dispH = 2032;
     IOMemoryMap *bootMapping = nullptr;
     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
@@ -306,7 +312,13 @@ struct Display {
     }
     bool backendFlipDeferred = false, backendFlipBoot = false, backendBootConfirmPending = false, bootPreFilledBlack = false;
     bool pendingQueueKick = false, backendStartDeferred = false;
+    bool backendActive = false;
+    uint64_t backendStartedGen = 0, gDpuBackendGen = 0, fenceBackendGen = 0;
+    const void *gDpuBackendOps = nullptr;
+    struct ActiveDpuBackend { uint64_t gen; bool contended; void release() {} };
+    ActiveDpuBackend loadActiveDpuBackend() const { return {gDpuBackendGen, false}; }
     bool canTimerKickNow() { return !panelPowerOff && !standbyRequested; }
+    bool bootScanoutCurrent() { return directBoot; }
     void ensurePendingConfirmArmed() {}
     void parkPendingKickIfWork() { pendingQueueKick = (stagedRequest || pendingSwapRequest()); }
     enum class FlipOutcome : uint8_t { Submitted, Busy, Unsubmitted, NeedsReslot };
@@ -317,7 +329,7 @@ struct Display {
     unsigned resumeCalls = 0;
     void resumeSuspendedConfirmation() { ++resumeCalls; }
     bool panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = true, bootCallerResuming = false;
-    void publishProtectedScanoutState(bool = false) const {}
+    bool publishProtectedScanoutState(bool = false) const { return true; }
     bool prepareHeadForResume(bool *fastBlank = nullptr, bool = true) { if (fastBlank) *fastBlank = false; return !panelPowerOff; }
     void reconcileBlankStandbyAfter(const OriginalLegacySwapRequest *) { if (gPanelBlanked) { standbyRequested = true; displayAwakeConfirmed = false; } }
     FlipOutcome flip(uint32_t, uint32_t, const DirectSlot * = nullptr, const OriginalLegacySwapRequest * = nullptr) { ++flipCalls; return FlipOutcome::Submitted; }
@@ -662,7 +674,7 @@ int main() {
 with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     root = Path(directory)
     wait_awake_method = extract_method('    bool displayMmioReady() {', '    void flipStagedNow() {')
-    (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, retire_en_method, finish_method, validate_method, wait_awake_method]))
+    (root / 'methods.inc').write_text('\n'.join([refresh_method, stage_method, boot_method, kick_host, retire_en_method, finish_method, validate_method, wait_awake_method]))
     (root / 'test.cpp').write_text(harness)
     (root / 'weak_syms.cpp').write_text('#include <cstdint>\nextern "C" volatile uint32_t sheng_system_sleeping = 0;\nextern "C" bool sheng_display_standby_mmio_ready(void) { return true; }\n')
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',

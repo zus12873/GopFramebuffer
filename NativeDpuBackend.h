@@ -334,7 +334,8 @@ struct NativeDpuBackendOps {
     const char *name;
     void *context;
 
-    // Lifecycle
+    // A successful start reserves the hardware until stop or retirement.
+    // A null stop means the provider needs no teardown callback.
     bool (*start)(void *ctx, uint32_t width, uint32_t height, uint32_t hz);
     void (*stop)(void *ctx);
 
@@ -345,7 +346,9 @@ struct NativeDpuBackendOps {
     bool (*blank)(void *ctx, bool blankOn);
     bool (*pollLatched)(void *ctx, uint64_t *outConfirmAbs);
 
-    // Per-page SMMU leaf audit, RecoveryDrain, deferred lock-contention re-query, and producer live-scanout write-wait
+    // Copy-only displays query without starting the DPU. A provider with
+    // no start callback can supply producer fences in either display mode.
+    // A CPU source may have no IOVA and may exceed the direct slot size.
     bool (*querySurfaceFences)(void *ctx, const native_dpu::SurfaceKey *keys, uint32_t count,
                                uint32_t *issued, uint32_t *retired, uint32_t *status);
     bool (*scanoutBusy)(void *ctx, uint64_t surfaceKey);
@@ -366,9 +369,18 @@ inline bool nativeDpuBackendOpsValid(const NativeDpuBackendOps *ops)
 }
 
 extern "C" {
+// Registry mutations run in sleepable context, never inside a backend callback.
+// Keep the table and context alive and immutable in identity until unregister
+// or replacement returns. Both operations drain the displaced generation.
+// Retiring while MMIO is gated acknowledges that the provider takes over any
+// outstanding hardware cleanup. No callback will be made after retirement.
 int native_dpu_register_backend(const NativeDpuBackendOps *ops) __attribute__((weak_import));
 void native_dpu_unregister_backend(const NativeDpuBackendOps *ops) __attribute__((weak_import));
+// Non-owning identity for comparison only. Use the guarded shims for dispatch.
 const NativeDpuBackendOps *native_dpu_active_backend(void) __attribute__((weak_import));
+// Safe to call from a sleepable wake path after the last display is gone.
+// Returns false while a stop is gated, claimed, or still being retired.
+bool native_dpu_drain_pending_stops(void) __attribute__((weak_import));
 bool native_dpu_scanout_busy(uint64_t surfaceKey) __attribute__((weak_import));
 void native_dpu_scanout_released(void) __attribute__((weak_import));
 }

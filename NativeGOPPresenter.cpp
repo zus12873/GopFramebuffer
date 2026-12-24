@@ -21,10 +21,12 @@ volatile uint64_t native_gop_wait_stats[7];
  * on is always the presenter's swap slot. native_gop_wait_reasons: [0] deadline, [1] interrupted, [2] other, [3] woken with a swap. */
 volatile uint64_t native_gop_wait_ring[64][3];volatile uint32_t native_gop_wait_ring_count;volatile uint32_t native_gop_wait_reasons[4];
 int proc_selfpid(void);
+boolean_t task_is_active(task_t);
 IOService *native_gop_presenter_create(void);
 bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
 void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
-// Provided by the display driver: finishes (status 0) or fails the swap that was offered.
+// Bind the accepting presenter on the display work loop before waking the client.
+void native_legacy_gpu_bind(void *display,IOService *presenter);
 void native_legacy_gpu_complete(void *display,int status);
 }
 class NativeGOPClient;
@@ -41,8 +43,11 @@ class NativeGOPPresenter : public IOService {
     IOService *memorySource=nullptr;
     // GPU hand-off (fb-gpu=1): one offered frame at a time, from the display driver to the privileged client.
     bool gpuMode=false,gpuClient=false;
+    // Fixed from reservation through completion. A null connection denotes
+    // the Adreno path, even if a NativeGOPClient shares the same task.
+    NativeGOPClient *gpuConnection=nullptr;
     struct {bool offered,delivered;uint64_t sequence;void *display;IOMemoryDescriptor *memory;IOMemoryMap *map;
-            uint64_t stride;uint32_t width,height,format;} swap={};
+            uint64_t stride;uint32_t width,height,format;task_t task;} swap={};
     uint64_t swapSequence=0;
     // The compositor swaps the same few surfaces. Each one's mapping into the client stays here under an id (NGPSwap reserved), so the client
     // keeps its GPU import of those pages and neither side maps 12000 scattered pages again per frame (untagged-203fd45bf: a half-float
@@ -51,15 +56,16 @@ class NativeGOPPresenter : public IOService {
     static constexpr unsigned kKept=6;
     Kept kept[kKept]={};
     uint32_t keptId=0;uint64_t keptUse=0;
-    void dropKept();
-    IOReturn waitSwap(task_t,uint64_t timeoutMs,NGPSwap *);
+    void failSwapLocked(IOReturn status,bool withdrawn=false);
+    IOReturn waitSwap(task_t,uint64_t timeoutMs,NGPSwap *,NativeGOPClient *client=nullptr);
     IOReturn completeSwap(uint64_t sequence,int status);
-    void abandonSwap();
+    void abandonSwap(NativeGOPClient *client=nullptr);
 public:
     void setMemorySource(IOService *source) {memorySource=source;}
     static IOReturn handoffCall(uint32_t op,task_t task,const void *in,size_t inSize,void *out,size_t outSize);
     static IOMemoryDescriptor *handoffMemory();
     bool offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
+    bool withdraw(void *display);
 private:
     IOReturn transfer(task_t,const NGPPresent &,NGPTransfer *);
 public:
@@ -146,21 +152,51 @@ bool NativeGOPPresenter::offer(void *display,IOMemoryDescriptor *memory,uint64_t
     IOLockLock(gate);
     bool accepted=online && gpuClient && !swap.offered;
     if(accepted) {
+        native_legacy_gpu_bind(display,this);
         memory->retain();
-        swap={true,false,++swapSequence,display,memory,nullptr,stride,width,height,format};
+        swap={true,false,++swapSequence,display,memory,nullptr,stride,width,height,format,nullptr};
         native_gop_gpu_offers=native_gop_gpu_offers+1;
         IOLockWakeup(gate,&swap,false);
     }
     IOLockUnlock(gate);return accepted;
 }
-IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *out) {
+// waitSwap reserves the slot before mapping, but cannot deliver it until
+// swap.map is published under this gate. A live recipient or a completion
+// already outside the gate still owns the write, regardless of elapsed time.
+bool NativeGOPPresenter::withdraw(void *display) {
+    IOLockLock(gate);
+    if(!swap.offered || swap.display!=display) {IOLockUnlock(gate);return false;}
+    if(swap.map) {
+        if(task_is_active(swap.task)) {IOLockUnlock(gate);return false;}
+        gpuClient=false;gpuConnection=nullptr;
+        failSwapLocked(kIOReturnAborted,true);
+        return true;
+    }
+    auto *memory=swap.memory;
+    swap={};
+    IOLockUnlock(gate);
+    memory->release();
+    __atomic_fetch_add(&native_gop_gpu_abandoned,1,__ATOMIC_RELAXED);
+    return true;
+}
+extern "C" bool native_gop_gpu_withdraw(IOService *presenter,void *display) {
+    return static_cast<NativeGOPPresenter *>(presenter)->withdraw(display);
+}
+IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *out,NativeGOPClient *client) {
     if(!gpuMode)return kIOReturnUnsupported;
     if(timeoutMs>1000)timeoutMs=1000;
     uint64_t deadline;clock_interval_to_deadline((uint32_t)timeoutMs,kMillisecondScale,&deadline);
     const uint64_t began=mach_absolute_time();
     native_gop_wait_stats[0]=native_gop_wait_stats[0]+1;native_gop_wait_stats[2]=timeoutMs;
     IOLockLock(gate);
-    gpuClient=true;
+    if(online && swap.map && !task_is_active(swap.task)) {
+        // Adreno has no close callback here. Register the replacement before
+        // completing the orphan so any new offer belongs to the next wait.
+        gpuConnection=client;
+        failSwapLocked(kIOReturnAborted);
+        return kIOReturnTimeout;
+    }
+    if(online && !swap.delivered) {gpuClient=true;gpuConnection=client;}
     while(online && (!swap.offered || swap.delivered)) {
         const wait_result_t woke=IOLockSleepDeadline(gate,&swap,deadline,THREAD_ABORTSAFE);
         if(woke!=THREAD_AWAKENED) {
@@ -184,7 +220,7 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
     }
     if(!online) {IOLockUnlock(gate);return kIOReturnNotReady;}
     native_gop_wait_reasons[3]=native_gop_wait_reasons[3]+1;
-    swap.delivered=true;
+    swap.delivered=true;gpuConnection=client;
     IOMemoryDescriptor *memory=swap.memory;memory->retain();
     const uint64_t sequence=swap.sequence,stride=swap.stride;const uint32_t width=swap.width,height=swap.height,format=swap.format;
     IOMemoryMap *map=nullptr;uint32_t id=0;
@@ -193,33 +229,41 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
     }
     IOLockUnlock(gate);
     // The frame's pages go into the client's task here, writable like any import (the GPU maps them for reading; the kernel pins and maintains them).
-    if(!map) {
-        map=memory->createMappingInTask(task,0,kIOMapAnywhere);
-        if(map && map->getVirtualAddress()) {
-            IOLockLock(gate);
-            Kept *victim=&kept[0];
-            for(Kept &k:kept) {if(!k.map) {victim=&k;break;} if(k.used<victim->used)victim=&k;}
-            Kept old=*victim;
-            memory->retain();map->retain();task_reference(task);
-            id=++keptId;if(!id)id=++keptId;
-            *victim={memory,map,task,id,++keptUse};
-            IOLockUnlock(gate);
-            OSSafeReleaseNULL(old.map);OSSafeReleaseNULL(old.memory);if(old.task)task_deallocate(old.task);
-        }
-    }
+    if(!map)map=memory->createMappingInTask(task,0,kIOMapAnywhere);
     memory->release();
     IOLockLock(gate);
-    if(!map || !map->getVirtualAddress() || !swap.offered || swap.sequence!=sequence) {
-        IOLockUnlock(gate);OSSafeReleaseNULL(map);__atomic_fetch_add(&native_gop_gpu_failures,1,__ATOMIC_RELAXED);return kIOReturnNoMemory;
+    // Withdrawal wins even if mapping failed. The client retries timeouts
+    // and must never fail or publish a mapping for a replacement sequence.
+    if(!swap.offered || swap.sequence!=sequence) {
+        IOLockUnlock(gate);OSSafeReleaseNULL(map);return kIOReturnTimeout;
     }
-    swap.map=map;
+    if(!map || !map->getVirtualAddress()) {
+        gpuClient=false;gpuConnection=nullptr;
+        failSwapLocked(kIOReturnNoMemory);
+        OSSafeReleaseNULL(map);
+        return kIOReturnNoMemory;
+    }
+    Kept old={};
+    if(!id) {
+        Kept *victim=&kept[0];
+        for(Kept &k:kept) {if(!k.map) {victim=&k;break;} if(k.used<victim->used)victim=&k;}
+        old=*victim;
+        swap.memory->retain();map->retain();task_reference(task);
+        id=++keptId;if(!id)id=++keptId;
+        *victim={swap.memory,map,task,id,++keptUse};
+    }
+    // The kept entry pins this task. It cannot be evicted while the slot
+    // is occupied and is detached under the same gate on abandonment.
+    swap.map=map;swap.task=task;
     out->sequence=sequence;out->address=map->getVirtualAddress();out->bytes=map->getLength();out->stride=stride;
     out->width=width;out->height=height;out->format=format;out->reserved=id;
-    IOLockUnlock(gate);return kIOReturnSuccess;
+    IOLockUnlock(gate);
+    OSSafeReleaseNULL(old.map);OSSafeReleaseNULL(old.memory);if(old.task)task_deallocate(old.task);
+    return kIOReturnSuccess;
 }
 IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status) {
     IOLockLock(gate);
-    if(!swap.offered || !swap.delivered || swap.sequence!=sequence) {IOLockUnlock(gate);return kIOReturnBadArgument;}
+    if(!swap.offered || !swap.map || swap.sequence!=sequence) {IOLockUnlock(gate);return kIOReturnBadArgument;}
     auto done=swap;swap={};
     IOLockUnlock(gate);
     OSSafeReleaseNULL(done.map);done.memory->release();
@@ -227,27 +271,28 @@ IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status) {
     else native_gop_gpu_completions=native_gop_gpu_completions+1;
     native_legacy_gpu_complete(done.display,status);return kIOReturnSuccess;
 }
-// The client went away with a frame outstanding: the display driver is told it failed, so it can use its own path instead of waiting forever.
-// The kept mappings go with the client (its task's mappings, the surfaces they hold).
-void NativeGOPPresenter::dropKept() {
-    if(!gate)return;
+// Detach the offer and its mapping cache together. Drop the gate before
+// releasing references or calling back into the display work loop.
+void NativeGOPPresenter::failSwapLocked(IOReturn status,bool withdrawn) {
+    auto done=swap;swap={};
     Kept all[kKept];
-    IOLockLock(gate);
     for(unsigned i=0;i<kKept;++i){all[i]=kept[i];kept[i]={};}
     IOLockUnlock(gate);
     for(Kept &k:all){OSSafeReleaseNULL(k.map);OSSafeReleaseNULL(k.memory);if(k.task)task_deallocate(k.task);}
-}
-void NativeGOPPresenter::abandonSwap() {
-    if(!gate)return;
-    dropKept();
-    IOLockLock(gate);
-    gpuClient=false;
-    auto done=swap;swap={};
-    IOLockUnlock(gate);
     if(!done.offered)return;
-    OSSafeReleaseNULL(done.map);if(done.memory)done.memory->release();
-    __atomic_fetch_add(&native_gop_gpu_abandoned,1,__ATOMIC_RELAXED);
-    native_legacy_gpu_complete(done.display,kIOReturnAborted);
+    OSSafeReleaseNULL(done.map);done.memory->release();
+    if(status==kIOReturnAborted)__atomic_fetch_add(&native_gop_gpu_abandoned,1,__ATOMIC_RELAXED);
+    else __atomic_fetch_add(&native_gop_gpu_failures,1,__ATOMIC_RELAXED);
+    // A successful withdraw returns the writer and both bindings directly
+    // to cancelGpuSwap on the display's work loop.
+    if(!withdrawn)native_legacy_gpu_complete(done.display,status);
+}
+void NativeGOPPresenter::abandonSwap(NativeGOPClient *client) {
+    if(!gate)return;
+    IOLockLock(gate);
+    if(client && client!=gpuConnection) {IOLockUnlock(gate);return;}
+    gpuClient=false;gpuConnection=nullptr;
+    failSwapLocked(kIOReturnAborted);
 }
 extern "C" void native_gop_presenter_set_source(IOService *presenter,IOService *nub) {
     if(NativeGOPPresenter *p=OSDynamicCast(NativeGOPPresenter,presenter))p->setMemorySource(nub);
@@ -312,7 +357,11 @@ bool NativeGOPClient::start(IOService *provider) {
     opened=controller->open(this);return opened;
 }
 void NativeGOPClient::stop(IOService *provider) {
-    if(opened){if(controller)controller->abandonSwap();controller->close(this);opened=false;}controller=nullptr;IOUserClient::stop(provider);
+    if(opened && controller) {
+        controller->abandonSwap(this);
+        controller->close(this);
+    }
+    opened=false;controller=nullptr;IOUserClient::stop(provider);
 }
 void NativeGOPClient::free() {if(task){task_deallocate(task);task=TASK_NULL;}IOUserClient::free();}
 IOReturn NativeGOPClient::modeAction(OSObject *target,void *,IOExternalMethodArguments *a) {
@@ -334,7 +383,7 @@ IOReturn NativeGOPClient::waitAction(OSObject *target,void *,IOExternalMethodArg
     if(!client || !client->opened || !client->controller)return kIOReturnNotOpen;
     if(a->structureInputDescriptor || a->structureOutputDescriptor || !a->structureInput || !a->structureOutput)return kIOReturnUnsupported;
     NGPWait q={};NGPSwap swap={};memcpy(&q,a->structureInput,sizeof(q));
-    IOReturn status=client->controller->waitSwap(client->task,q.timeout_ms,&swap);
+    IOReturn status=client->controller->waitSwap(client->task,q.timeout_ms,&swap,client);
     if(status==kIOReturnSuccess)memcpy(a->structureOutput,&swap,sizeof(swap));return status;
 }
 IOReturn NativeGOPClient::completeAction(OSObject *target,void *,IOExternalMethodArguments *a) {

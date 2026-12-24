@@ -11,6 +11,7 @@ source = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().pa
 text = source.read_text()
 methods = []
 for start, end, keep in [('    static bool resolveCpuSourceSignature(', '    static void fenceFired(', ''),
+                         ('    void cancelGpuSwap()', '    // Called by the GPU client', ''),
                          ('    bool cancelSwapsAfterTimeout()', '\n    }\n#endif', '\n    }')]:
     at = text.index(start)
     methods.append(text[at:text.index(end, at)].replace(' override', '') + keep)
@@ -108,15 +109,23 @@ struct Timer {
 };
 
 struct ActiveDpuBackend { const NativeDpuBackendOps *ops; uint64_t gen; bool contended; };
-static bool gBackendContended = false;
+static bool gBackendContended = false, gBackendFenceRequired = false;
 static bool gPanelBlanked = false;
 static void sheng_display_standby_notify(bool) {}
 static uint64_t gBackendGen = 1;
+static uint64_t &gDpuBackendGen = gBackendGen;
 static inline ActiveDpuBackend loadActiveDpuBackend() {
     if (gBackendContended) return {nullptr, 0, true};
     return {__atomic_load_n(&gDpuBackendOps, __ATOMIC_ACQUIRE), gBackendGen, false};
 }
+struct BootWrite { static void finish(uint64_t) {} };
+struct IOService { void release() {} };
+#define OSSafeReleaseNULL(x) do { if (x) { (x)->release(); (x) = nullptr; } } while (0)
+static bool native_gop_gpu_withdraw(IOService *, void *) { return true; }
 struct Display {
+    uint64_t displayId = 1;
+    IOService *gpuPresenter = nullptr;
+    void release() {}
     struct UbwcInfo { bool active = false; };
     struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t used = 0, physical = 0, midPhysical = 0, lastPhysical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; uint64_t mappedBackendGen = 0, mappedActivationSeq = 0; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
@@ -132,7 +141,7 @@ struct Display {
     uint64_t fenceSince = 0, vsyncPllAnchor = 0, measuredPeriod = 0, lastConfirmedLatchAbs = 0, pendingSwapTime = 0;
     int pendingSlot = -1;
     bool fenceCaptured = false, fenceSlow = false, traceGpuComplete = false, gpuRetired = false, transferred = false;
-    bool gopSurfaceFence = false, gopFenceIrq = false, e1HaveSurf = false, fenceWatchArmed = false;
+    bool directOn = true, gopSurfaceFence = false, gopFenceIrq = false, e1HaveSurf = false, fenceWatchArmed = false;
     bool phase1 = false, latchCoarseWake = false, timedKickDeferred = false, hasBackendLayout = false, backendActive = false, bootPreFilledBlack = false;
     uint64_t backendStartedGen = 0;
     uint32_t e1SurfTarget[2] = {0, 0}, e1SurfEpoch = 0;
@@ -329,6 +338,20 @@ int main() {
         bSub = 30; bRet = 30; lastKey = {};
         assert(d.gpuWrote(&rLin, &linSlot, nullptr, &threePage));
         assert(lastKey.iova == 0x33000000u && lastKey.mappingSerial == 88ull);
+
+        // Native 3048 x 2032 RGhA is larger than the direct-slot page array.
+        IOMemoryDescriptor full;
+        full.len = 3048ull * 2032 * 8;
+        full.physBase = 0x100000000ull;
+        const uint32_t pages = uint32_t((full.len + 4095) / 4096);
+        assert(pages > 8192);
+        bCalls = 0; bSub = 31; bRet = 30;
+        assert(!d.gpuWrote(&rLin, nullptr, nullptr, &full));
+        assert(bCalls == 1 && lastKey.pages == pages && lastKey.first == full.physBase);
+        assert(lastKey.middle == full.physBase + (pages / 2) * 4096ull);
+        assert(lastKey.last == full.physBase + (pages - 1) * 4096ull);
+        bRet = 31;
+        assert(d.gpuWrote(&rLin, nullptr, nullptr, &full) && !full.prepared);
 
         // Failed prepare() on backend-only config MUST defer (never take CPU-only shortcut!)
         IOMemoryDescriptor badMem; badMem.len = 4096; badMem.failPrepare = true;
