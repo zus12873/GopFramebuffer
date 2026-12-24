@@ -100,7 +100,7 @@ static inline ActiveDpuBackend loadActiveDpuBackend() {
 }
 struct Display {
     struct UbwcInfo { bool active = false; };
-    struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t used = 0, physical = 0, midPhysical = 0, lastPhysical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; bool mappedWithBackend = false; };
+    struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t used = 0, physical = 0, midPhysical = 0, lastPhysical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; uint64_t mappedBackendGen = 0; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
     const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *gpuBypassRequest = nullptr, *reslotBudgetRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
@@ -108,7 +108,7 @@ struct Display {
     uint64_t reslotBudgetSince = 0;
     const IOMemoryDescriptor *fenceMemory = nullptr;
     uint64_t fencePhysical = 0, fenceMidPhysical = 0, fenceLastPhysical = 0, fenceMapGen = 0, fenceBackendGen = 0;
-    bool fenceUbwcActive = false, fenceUsedBackend = false;
+    bool fenceUbwcActive = false, fenceUsedBackend = false, fenceCapturedBothRings = false;
     uint64_t validatedAt[8] = {}, validatedAtMach[8] = {}, traceRequestIds[8] = {};
     uint32_t fenceTarget = 0, fenceTarget1 = 0, lastFenceWaitUs = 0;
     uint64_t fenceSince = 0, vsyncPllAnchor = 0, measuredPeriod = 0, lastConfirmedLatchAbs = 0, pendingSwapTime = 0;
@@ -231,6 +231,30 @@ int main() {
         slot.mapGen = 2;
         assert(!d.gpuWrote(&req, &slot));
         assert(d.fenceMemory == &compB && d.fenceMapGen == 2 && d.fenceSince == 1500);
+    }
+
+
+    // R9-M2: Switching from dual-ring query to legacy single-ring query must invalidate and re-capture
+    // rather than interpreting dual-ring targets as a single global target.
+    {
+        Display d;
+        IOMemoryDescriptor mMode;
+        OriginalLegacySwapRequest req = {};
+        Display::DirectSlot slot = {nullptr, &mMode, 0x4000u, 4, 0xA000ull, 0xA000ull, 0xA000ull, {false}, nullptr, 4, 1, 0};
+        querySurf = nullptr; queryBoth = bothRingsFn; queryDetail = detail; queryLegacy = legacy; queryLockfree = nullptr;
+        bothKnown = true; qR0Sub = 100; qR0Hw = 99; qR1Sub = 200; qR1Hw = 199;
+        d.fenceTimer = &d.timer;
+        clockNow = 2000;
+        assert(!d.gpuWrote(&req, &slot));
+        assert(d.fenceCaptured && d.fenceCapturedBothRings && d.fenceTarget == 100 && d.fenceTarget1 == 200);
+        // Dual-ring temporarily fails; legacy query succeeds with lower global sequence (50/49):
+        bothKnown = false;
+        queryKnown = true; querySubmitted = 50; queryRetired = 49;
+        clockNow = 2200;
+        assert(!d.gpuWrote(&req, &slot));
+        assert(d.fenceCaptured && !d.fenceCapturedBothRings && d.fenceTarget == 50 && d.fenceTarget1 == 0);
+        queryRetired = 50;
+        assert(d.gpuWrote(&req, &slot));
     }
 
     std::puts("PASS: actual display methods (single-ring, dual-ring both_rings_fences, B2/M3 backing-keyed UBWC fence, cancellation, CPU-only fallback)");
