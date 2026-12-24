@@ -320,7 +320,7 @@ struct Display {
     void publishProtectedScanoutState(bool = false) const {}
     bool prepareHeadForResume(bool *fastBlank = nullptr, bool = true) { if (fastBlank) *fastBlank = false; return !panelPowerOff; }
     void reconcileBlankStandbyAfter(const OriginalLegacySwapRequest *) { if (gPanelBlanked) { standbyRequested = true; displayAwakeConfirmed = false; } }
-    FlipOutcome flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; return FlipOutcome::Submitted; }
+    FlipOutcome flip(uint32_t, uint32_t, const DirectSlot * = nullptr, const OriginalLegacySwapRequest * = nullptr) { ++flipCalls; return FlipOutcome::Submitted; }
     void noteSlotFlipSubmitted(const OriginalLegacySwapRequest *request, int slot, uint32_t) { directBoot = false; native_noop(request, slot); pendingSlot = slot; latchRequest = request; transferred = true; armLatchTimer(true); }
     void failUnshownSwap(const OriginalLegacySwapRequest *request, bool = true) { untake(request); finishTransfer(request, true, 0); }
     static void native_noop(const OriginalLegacySwapRequest *, int) {}

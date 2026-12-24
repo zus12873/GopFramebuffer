@@ -10,7 +10,7 @@ import tempfile
 source = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / 'NativeLegacyDisplay.cpp'
 text = source.read_text()
 methods = []
-for start, end, keep in [('    bool gpuWrote(', '    static void fenceFired(', ''),
+for start, end, keep in [('    static bool resolveCpuSourceSignature(', '    static void fenceFired(', ''),
                          ('    bool cancelSwapsAfterTimeout()', '\n    }\n#endif', '\n    }')]:
     at = text.index(start)
     methods.append(text[at:text.index(end, at)].replace(' override', '') + keep)
@@ -27,13 +27,21 @@ harness = r'''
 struct OriginalLegacySwapRequest {};
 struct OSObject {};
 using IOByteCount = uint64_t;
+using IOReturn = int32_t;
+static constexpr IOReturn kIOReturnSuccess = 0;
+static constexpr IOReturn kIOReturnNoMemory = -536870211;
 static constexpr unsigned kIOMemoryMapperNone = 0;
 struct IOMemoryDescriptor {
     uint64_t len = 4096;
     uint64_t physBase = 0x1000;
+    bool failPrepare = false;
+    bool prepared = false;
+    IOReturn prepare() { if (failPrepare) return kIOReturnNoMemory; prepared = true; return kIOReturnSuccess; }
+    void complete() { prepared = false; }
     uint64_t getLength() const { return len; }
     uint64_t getPhysicalSegment(IOByteCount offset, IOByteCount *length, unsigned) const {
-        if (length) *length = (offset < len) ? (len - offset) : 0;
+        if (!prepared || offset >= len) { if (length) *length = 0; return 0; }
+        if (length) *length = len - offset;
         return physBase + offset;
     }
 };
@@ -267,7 +275,70 @@ int main() {
         assert(d.gpuWrote(&req, &slot));
     }
 
-    std::puts("PASS: actual display methods (single-ring, dual-ring both_rings_fences, B2/M3 backing-keyed UBWC fence, cancellation, CPU-only fallback)");
+    // R12-B4: Production resolveCpuSourceSignature + gpuWrote(cpuSource) tests:
+    // 3-page descriptor -> page[0], page[1] (offset 4096, NOT 6144), page[2]; 1-page -> all equal;
+    // companion-backed slot does not leak companion IOVA/mapGen; failed prepare() defers on backend-only config.
+    {
+        static native_dpu::SurfaceKey lastKey = {};
+        static unsigned bCalls = 0;
+        static uint32_t bSub = 10, bRet = 9;
+        NativeDpuBackendOps ops = {};
+        ops.abiVersion = native_dpu::kBackendAbiVersion;
+        ops.structSize = sizeof(ops);
+        ops.querySurfaceFences = [](void *, const native_dpu::SurfaceKey *keys, uint32_t count,
+                                    uint32_t *sub, uint32_t *ret, uint32_t *st) -> bool {
+            ++bCalls;
+            if (count && keys) lastKey = keys[0];
+            *sub = bSub; *ret = bRet; *st = 0;
+            return true;
+        };
+        gDpuBackendOps = &ops;
+        d.backendActive = true; d.backendStartedGen = gBackendGen;
+        querySurf = nullptr; queryBoth = nullptr; queryDetail = nullptr; queryLegacy = nullptr;
+
+        IOMemoryDescriptor threePage; threePage.len = 3 * 4096; threePage.physBase = 0x80000000ull;
+        IOMemoryDescriptor compMem; compMem.len = 4 * 4096; compMem.physBase = 0x90000000ull;
+        Display::DirectSlot compSlot = {};
+        compSlot.memory = &threePage; compSlot.compMemory = &compMem;
+        compSlot.physical = 0x90000000ull; compSlot.iova = 0x22000000u; compSlot.mapGen = 77;
+        OriginalLegacySwapRequest r3;
+        bCalls = 0; lastKey = {}; bSub = 10; bRet = 9;
+        assert(!d.gpuWrote(&r3, &compSlot, nullptr, &threePage));
+        assert(bCalls == 1);
+        assert(lastKey.first == 0x80000000ull);
+        assert(lastKey.middle == 0x80001000ull);  // page[3/2] = page[1] (offset 4096, page-aligned!)
+        assert(lastKey.last == 0x80002000ull);
+        assert(lastKey.pages == 3u);
+        assert(lastKey.iova == 0u && lastKey.mappingSerial == 0ull); // companion IOVA/mapGen NOT leaked!
+        bRet = 10;
+        assert(d.gpuWrote(&r3, &compSlot, nullptr, &threePage));
+
+        // 1-page descriptor: first == mid == last == physBase
+        IOMemoryDescriptor onePage; onePage.len = 4096; onePage.physBase = 0x81000000ull;
+        OriginalLegacySwapRequest r1p;
+        bSub = 20; bRet = 20; lastKey = {};
+        assert(d.gpuWrote(&r1p, nullptr, nullptr, &onePage));
+        assert(lastKey.first == 0x81000000ull && lastKey.middle == 0x81000000ull &&
+               lastKey.last == 0x81000000ull && lastKey.pages == 1u && lastKey.mappingSerial == 0ull);
+
+        // Matching linear slot supplies its own IOVA & mapGen
+        Display::DirectSlot linSlot = {};
+        linSlot.memory = &threePage; linSlot.compMemory = nullptr;
+        linSlot.physical = 0x80000000ull; linSlot.iova = 0x33000000u; linSlot.mapGen = 88;
+        OriginalLegacySwapRequest rLin;
+        bSub = 30; bRet = 30; lastKey = {};
+        assert(d.gpuWrote(&rLin, &linSlot, nullptr, &threePage));
+        assert(lastKey.iova == 0x33000000u && lastKey.mappingSerial == 88ull);
+
+        // Failed prepare() on backend-only config MUST defer (never take CPU-only shortcut!)
+        IOMemoryDescriptor badMem; badMem.len = 4096; badMem.failPrepare = true;
+        OriginalLegacySwapRequest rBad;
+        bCalls = 0;
+        assert(!d.gpuWrote(&rBad, nullptr, nullptr, &badMem));
+        assert(bCalls == 0);
+        gDpuBackendOps = nullptr;
+    }
+    std::puts("PASS: actual display methods (single-ring, dual-ring both_rings_fences, B2/M3 backing-keyed UBWC fence, R12-B4 CPU-source signature, cancellation, CPU-only fallback)");
 }
 '''
 
