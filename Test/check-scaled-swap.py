@@ -32,7 +32,7 @@ if 'if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();' in
 for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            const int prevPendingSlot=d->pendingSlot;\n            const int prevShownSlot=d->shownSlot;\n            if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot();',
              '                if(!waitDisplayAwake()) {\n                    stat(8);note(8,-1,request);\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                const BootTransition bt=directToBoot(request,BootCaller::Blank);',
              '                if(!waitDisplayAwake()) {\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                if(backendStartDeferred && displayMmioReady() &&\n                   ensureBackendStarted()==BackendStartStatus::Active && !directSlots[slot].ubwc.active) {',
-             '        if(!waitDisplayAwake()) {\n            failUnshownSwap(request,false);\n            return;\n        }\n        const BootTransition bt=directToBoot(request,BootCaller::Copy);'):
+             '        if(!waitDisplayAwake()) {\n            failUnshownSwap(request,false);\n            return;\n        }\n        if(reslotBudgetExpired(request)){failUnshownSwap(request,canTimerKickNow());return;}\n        const BootTransition bt=directToBoot(request,BootCaller::Copy);'):
     if site not in text:
         raise SystemExit(f'FAIL: missing guarded DPU MMIO site: {site!r}')
 
@@ -245,6 +245,8 @@ struct Display {
     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
     bool primary = true, logicalPM = true, transferred = false, gpuRetired = false;
     const OriginalLegacySwapRequest *gpuBypassRequest = nullptr, *reslotBudgetRequest = nullptr;
+    void clearReslotBudget(const OriginalLegacySwapRequest *r) { if (r && reslotBudgetRequest == r) { reslotBudgetRequest = nullptr; reslotBudgetSince = 0; } }
+    bool reslotBudgetExpired(const OriginalLegacySwapRequest *r) const { if (!r || reslotBudgetRequest != r || !reslotBudgetSince) return false; uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - reslotBudgetSince, &ns); return ns >= kBackendFlipRetryNs; }
     bool gpuBypassNext = false;
     uint64_t reslotBudgetSince = 0;
     bool timedKickDeferred = false;
@@ -266,7 +268,7 @@ struct Display {
     int fakeFenceTimer = 1;
     int *fenceTimer = &fakeFenceTimer;
     struct UbwcInfo { bool active = false; };
-    struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t physical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; uint64_t mappedBackendGen = 0; };
+    struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t physical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; uint64_t mappedBackendGen = 0, mappedActivationSeq = 0; };
     DirectSlot directSlots[4] = {};
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
