@@ -30,9 +30,9 @@ if 'extern "C" void sheng_display_standby_wait_awake' in text:
 if 'if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();' in text:
     raise SystemExit('FAIL: NativeLegacyDisplay.cpp ignores sheng_display_standby_wait_awake return value')
 for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            if(d->waitDisplayAwake())d->directToBoot();',
-             '            if(!waitDisplayAwake()) {\n                transferred=true;\n                stat(8);note(8,-1,request);\n                finishTransfer(request,false,mach_absolute_time());\n                return;\n            }\n            directToBoot();',
+             '            if(!waitDisplayAwake()) {\n                transferred=true;\n                stat(8);note(8,-1,request);\n                finishTransfer(request,false,mach_absolute_time());\n                return;\n            }\n            if(!directToBoot(request,BootCaller::Blank)) {',
              '                if(!waitDisplayAwake()) {\n                    transferred=true;\n                    finishTransfer(request,false,mach_absolute_time());\n                    return;\n                }\n                noteScanTaken(request,directSlots[slot].memory);',
-             '        if(snapshotPin.deferFallbackKickIfActive())return;\n        if(!waitDisplayAwake()) {\n            transferred=true;\n            finishTransfer(request,false,mach_absolute_time());\n            return;\n        }\n        directToBoot();'):
+             '        if(snapshotPin.deferFallbackKickIfActive())return;\n        if(!waitDisplayAwake()) {\n            transferred=true;\n            finishTransfer(request,false,mach_absolute_time());\n            return;\n        }\n        if(!directToBoot(request,BootCaller::Copy)) {'):
     if site not in text:
         raise SystemExit(f'FAIL: missing guarded DPU MMIO site: {site!r}')
 
@@ -171,6 +171,8 @@ static bool gPanelBlanked = false;
 static void sheng_display_standby_notify(bool) {}
 static bool gStandbyAwake = true;
 static bool sheng_display_standby_wait_awake(void) { return gStandbyAwake; }
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+volatile uint32_t sheng_system_sleeping = 0;
 static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
 
 static struct Counters {
@@ -296,11 +298,17 @@ struct Display {
         return gC.gpuReady;
     }
     bool backendFlipDeferred = false;
-    bool flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; return true; }
+    enum class FlipOutcome : uint8_t { Submitted, Busy, Unsubmitted };
+    enum class BootCaller : uint8_t { None, Blank, Copy };
+    FlipOutcome flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; return FlipOutcome::Submitted; }
+    void noteSlotFlipSubmitted(const OriginalLegacySwapRequest *request, int slot, uint32_t) { directBoot = false; native_noop(request, slot); pendingSlot = slot; latchRequest = request; transferred = true; armLatchTimer(true); }
+    void failUnshownSwap(const OriginalLegacySwapRequest *request) { untake(request); finishTransfer(request, true, 0); }
+    static void native_noop(const OriginalLegacySwapRequest *, int) {}
+    void untake(const OriginalLegacySwapRequest *) {}
     void deferBackendFlip(const OriginalLegacySwapRequest *, int, uint32_t) { backendFlipDeferred = true; transferred = true; }
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
-    void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }
+    bool directToBoot(const OriginalLegacySwapRequest * = nullptr, BootCaller = BootCaller::None) { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; return true; }
     bool retireSwap(const OriginalLegacySwapRequest *r, bool force, uint64_t) {
         ++retireCalls;
         if (!retirementEnabled(force) || !gC.retireOk) return false;
@@ -613,7 +621,7 @@ with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     wait_awake_method = extract_method('    bool waitDisplayAwake() const {', '    void flipStagedNow() {')
     (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, retire_en_method, finish_method, validate_method, wait_awake_method]))
     (root / 'test.cpp').write_text(harness)
-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-pointer-bool-conversion',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     '-I', str(repo),
                     str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
