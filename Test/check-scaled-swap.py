@@ -172,7 +172,7 @@ static void sheng_display_standby_notify(bool) {}
 static bool gStandbyAwake = true;
 static bool sheng_display_standby_wait_awake(void) { return gStandbyAwake; }
 extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
-volatile uint32_t sheng_system_sleeping = 0;
+extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
 static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
 
 static struct Counters {
@@ -297,7 +297,8 @@ struct Display {
         ++gC.gpuWroteCalls;
         return gC.gpuReady;
     }
-    bool backendFlipDeferred = false;
+    bool backendFlipDeferred = false, backendBootConfirmPending = false;
+    bool panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = true, bootCallerResuming = false;
     enum class FlipOutcome : uint8_t { Submitted, Busy, Unsubmitted };
     enum class BootCaller : uint8_t { None, Blank, Copy };
     FlipOutcome flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; return FlipOutcome::Submitted; }
@@ -309,7 +310,7 @@ struct Display {
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     bool directToBoot(const OriginalLegacySwapRequest * = nullptr, BootCaller = BootCaller::None) { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; return true; }
-    bool retireSwap(const OriginalLegacySwapRequest *r, bool force, uint64_t) {
+    bool retireSwap(const OriginalLegacySwapRequest *r, bool force, uint64_t, bool = false) {
         ++retireCalls;
         if (!retirementEnabled(force) || !gC.retireOk) return false;
         ++gC.finishCalls;
@@ -618,11 +619,12 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     root = Path(directory)
-    wait_awake_method = extract_method('    bool waitDisplayAwake() const {', '    void flipStagedNow() {')
+    wait_awake_method = extract_method('    bool displayMmioReady() {', '    void flipStagedNow() {')
     (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, retire_en_method, finish_method, validate_method, wait_awake_method]))
     (root / 'test.cpp').write_text(harness)
-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-pointer-bool-conversion',
+    (root / 'weak_syms.cpp').write_text('#include <cstdint>\nextern "C" volatile uint32_t sheng_system_sleeping = 0;\nextern "C" bool sheng_display_standby_mmio_ready(void) { return true; }\n')
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     '-I', str(repo),
-                    str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
+                    str(root / 'test.cpp'), str(root / 'weak_syms.cpp'), '-o', str(root / 'test')], check=True)
     subprocess.run([str(root / 'test')], check=True)
