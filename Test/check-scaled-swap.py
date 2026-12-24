@@ -30,9 +30,9 @@ if 'extern "C" void sheng_display_standby_wait_awake' in text:
 if 'if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();' in text:
     raise SystemExit('FAIL: NativeLegacyDisplay.cpp ignores sheng_display_standby_wait_awake return value')
 for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            const int prevPendingSlot=d->pendingSlot;\n            const int prevShownSlot=d->shownSlot;\n            if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot();',
-             '            if(!waitDisplayAwake()) {\n                transferred=true;\n                stat(8);note(8,-1,request);\n                finishTransfer(request,false,mach_absolute_time());\n                return;\n            }\n            if(!directToBoot(request,BootCaller::Blank)) {',
+             '                if(!waitDisplayAwake()) {\n                    transferred=true;\n                    stat(8);note(8,-1,request);\n                    finishTransfer(request,false,mach_absolute_time());\n                    return;\n                }\n                const BootTransition bt=directToBoot(request,BootCaller::Blank);',
              '                if(!waitDisplayAwake()) {\n                    transferred=true;\n                    finishTransfer(request,false,mach_absolute_time());\n                    return;\n                }\n                if(backendStartDeferred && displayMmioReady() && ensureBackendStarted() && !directSlots[slot].ubwc.active) {',
-             '        if(!waitDisplayAwake()) {\n            transferred=true;\n            finishTransfer(request,false,mach_absolute_time());\n            return;\n        }\n        if(!directToBoot(request,BootCaller::Copy)) {'):
+             '        if(!waitDisplayAwake()) {\n            transferred=true;\n            finishTransfer(request,false,mach_absolute_time());\n            return;\n        }\n        const BootTransition bt=directToBoot(request,BootCaller::Copy);'):
     if site not in text:
         raise SystemExit(f'FAIL: missing guarded DPU MMIO site: {site!r}')
 
@@ -261,7 +261,7 @@ struct Display {
     int fakeFenceTimer = 1;
     int *fenceTimer = &fakeFenceTimer;
     struct UbwcInfo { bool active = false; };
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; UbwcInfo ubwc; };
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t physical; UbwcInfo ubwc; };
     DirectSlot directSlots[4] = {};
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
@@ -290,7 +290,7 @@ struct Display {
     void noteScanTaken(const OriginalLegacySwapRequest *, const void *) {}
     int directSlot(OSObject *s, IOMemoryDescriptor *m) {
         ++gC.directSlotCalls;
-        directSlots[1] = {s, m, 0x10000000U, {}};
+        directSlots[1] = {s, m, 0x10000000U, 0x10000000ULL, {}};
         return 1;
     }
     bool gpuWrote(const OriginalLegacySwapRequest *, const DirectSlot *, E1Snapshot *) {
@@ -301,11 +301,14 @@ struct Display {
     bool pendingQueueKick = false, backendStartDeferred = false;
     bool canTimerKickNow() { return !panelPowerOff && !standbyRequested; }
     void ensurePendingConfirmArmed() {}
+    void parkPendingKickIfWork() { pendingQueueKick = (stagedRequest || pendingSwapRequest()); }
     bool ensureBackendStarted() { backendStartDeferred = false; return true; }
-    void resumeSuspendedConfirmation() {}
+    unsigned resumeCalls = 0;
+    void resumeSuspendedConfirmation() { ++resumeCalls; }
     bool panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = true, bootCallerResuming = false;
     enum class FlipOutcome : uint8_t { Submitted, Busy, Unsubmitted };
     enum class BootCaller : uint8_t { None, Blank, Copy };
+    enum class BootTransition : uint8_t { Confirmed, Deferred, Failed };
     FlipOutcome flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; return FlipOutcome::Submitted; }
     void noteSlotFlipSubmitted(const OriginalLegacySwapRequest *request, int slot, uint32_t) { directBoot = false; native_noop(request, slot); pendingSlot = slot; latchRequest = request; transferred = true; armLatchTimer(true); }
     void failUnshownSwap(const OriginalLegacySwapRequest *request, bool = true) { untake(request); finishTransfer(request, true, 0); }
@@ -314,7 +317,7 @@ struct Display {
     void deferBackendFlip(const OriginalLegacySwapRequest *, int, uint32_t) { backendFlipDeferred = true; transferred = true; }
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
-    bool directToBoot(const OriginalLegacySwapRequest * = nullptr, BootCaller = BootCaller::None) { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; return true; }
+    BootTransition directToBoot(const OriginalLegacySwapRequest * = nullptr, BootCaller = BootCaller::None) { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; return BootTransition::Confirmed; }
     bool retireSwap(const OriginalLegacySwapRequest *r, bool force, uint64_t, bool = false) {
         ++retireCalls;
         if (!retirementEnabled(force) || !gC.retireOk) return false;
@@ -617,6 +620,29 @@ int main() {
         d.pendingReq = nullptr;
     }
 
+    /* === I3: Non-blank validateSwap() during panelPowerOff==true must NOT clear standbyRequested or call resume === */
+    {
+        const uint64_t st = uint64_t(dispW) * 4 + 128;
+        std::vector<unsigned char> buf(size_t(st * dispH), 0x22);
+        IOMemoryDescriptor mem(buf.data(), buf.size());
+        FakeSurface surf(&mem, dispW, dispH, st, buf.size(), 0x42475241U, 0);
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        auto req = makeReq(&surf, dispW, dispH, full, full, 1, 0, 0);
+        gPanelBlanked = true;
+        d.panelPowerOff = true;
+        d.standbyRequested = true;
+        native_legacy_panel_off = 1;
+        const unsigned resBefore = d.resumeCalls;
+        assert(d.validateSwap(&req));
+        assert(!gPanelBlanked);
+        assert(d.standbyRequested);
+        assert(native_legacy_panel_off == 1);
+        assert(d.resumeCalls == resBefore);
+        d.panelPowerOff = false;
+        d.standbyRequested = false;
+        native_legacy_panel_off = 0;
+        d.removeValidated(&req);
+    }
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");
     return 0;
 }

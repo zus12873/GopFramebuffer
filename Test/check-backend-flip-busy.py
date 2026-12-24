@@ -30,7 +30,7 @@ seqlock_code = extract(
 
 reg_code = extract(
     'extern "C" int native_dpu_register_backend(',
-    'extern "C" const NativeDpuBackendOps *native_dpu_active_backend(')
+    'extern "C" bool native_adreno_scanout_busy(')
 
 parts = [
     extract('    struct Taken {', '    // M4.8 Component B:'),
@@ -65,19 +65,28 @@ WEAK_SYMS_COMMON = r'''
 #include <cstdint>
 extern "C" volatile uint32_t sheng_system_sleeping = 0;
 extern "C" volatile uint32_t gTestMmioReady = 1;
-extern "C" bool gWakeResult = true;
-extern "C" unsigned gWakeCalls = 0, gStandbyOnCalls = 0, gStandbyOffCalls = 0;
-extern "C" uint32_t gScanoutSlots[4] = {};
-extern "C" bool sheng_display_standby_wait_awake(void) { ++gWakeCalls; return gWakeResult; }
-extern "C" void sheng_display_standby_notify(bool wantOff) { if (wantOff) ++gStandbyOnCalls; else ++gStandbyOffCalls; }
+extern "C" volatile uint32_t gStandbyWantOff = 0;
+extern "C" volatile uint32_t gStandbyGatesMmio = 0;
+extern "C" bool gWakeResult = true, gWakeSetsMmioReady = false;
+extern "C" unsigned gWakeCalls = 0, gStandbyOnCalls = 0, gStandbyOffCalls = 0, gScanoutReleasedCalls = 0;
+extern "C" uint64_t gScanoutSlots[4] = {};
+extern "C" bool sheng_display_standby_wait_awake(void) { ++gWakeCalls; if (gWakeResult && gWakeSetsMmioReady) __atomic_store_n(&gTestMmioReady, 1u, __ATOMIC_RELEASE); return gWakeResult; }
+extern "C" void sheng_display_standby_notify(bool wantOff) {
+    __atomic_store_n(&gStandbyWantOff, wantOff ? 1u : 0u, __ATOMIC_RELEASE);
+    if (wantOff) ++gStandbyOnCalls; else ++gStandbyOffCalls;
+}
 extern "C" void sheng_dpu_vblank_arm(bool) {}
-extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint32_t val) { if (slot < 4) gScanoutSlots[slot] = val; }
+extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint64_t val) { if (slot < 4) gScanoutSlots[slot] = val; }
 extern "C" void native_adreno_disarm_display_watch(void) {}
+extern "C" void native_adreno_scanout_released(void) { __atomic_fetch_add(&gScanoutReleasedCalls, 1u, __ATOMIC_RELAXED); }
 '''
 
 WEAK_SYMS_PRESENT_CPP = WEAK_SYMS_COMMON + r'''
 extern "C" bool sheng_display_standby_mmio_ready(void) {
-    return __atomic_load_n(&gTestMmioReady, __ATOMIC_ACQUIRE) != 0u;
+    if (__atomic_load_n(&gTestMmioReady, __ATOMIC_ACQUIRE) == 0u) return false;
+    if (__atomic_load_n(&gStandbyGatesMmio, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&gStandbyWantOff, __ATOMIC_ACQUIRE) != 0u) return false;
+    return true;
 }
 '''
 
@@ -148,14 +157,16 @@ static bool gPanelBlanked = false;
 static volatile uint32_t native_legacy_panel_off = 0;
 extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern "C" volatile uint32_t gTestMmioReady;
-extern "C" bool gWakeResult;
-extern "C" unsigned gWakeCalls, gStandbyOnCalls, gStandbyOffCalls;
-extern "C" uint32_t gScanoutSlots[4];
+extern "C" volatile uint32_t gStandbyWantOff;
+extern "C" volatile uint32_t gStandbyGatesMmio;
+extern "C" bool gWakeResult, gWakeSetsMmioReady;
+extern "C" unsigned gWakeCalls, gStandbyOnCalls, gStandbyOffCalls, gScanoutReleasedCalls;
+extern "C" uint64_t gScanoutSlots[4];
 extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
 extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 extern "C" void sheng_display_standby_notify(bool wantOff) __attribute__((weak_import));
 extern "C" void sheng_dpu_vblank_arm(bool) __attribute__((weak_import));
-extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint32_t val) __attribute__((weak_import));
+extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint64_t val) __attribute__((weak_import));
 extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));
 static uint64_t gNow = 1000000000ull;
 static uint64_t mach_absolute_time() { return gNow; }
@@ -261,7 +272,8 @@ struct Backend {
     bool hasPending = false;
     bool latched = false;
     bool mmioTrap = false;
-    unsigned startCalls = 0, canCalls = 0, presentCalls = 0, refusedBusy = 0, pollCalls = 0, released = 0, stopCalls = 0, fenceQueryCalls = 0;
+    bool busyResult = false;
+    unsigned startCalls = 0, canCalls = 0, presentCalls = 0, refusedBusy = 0, pollCalls = 0, released = 0, stopCalls = 0, fenceQueryCalls = 0, busyCalls = 0;
 };
 static Backend gB, gB2;
 static bool bkStart(void *ctx, uint32_t, uint32_t, uint32_t) {
@@ -296,6 +308,11 @@ static bool bkPoll(void *ctx, uint64_t *) {
 }
 static void bkReleased(void *ctx) { ++static_cast<Backend *>(ctx)->released; }
 static void bkStop(void *ctx) { auto *b = static_cast<Backend *>(ctx); assert(!b->mmioTrap); ++b->stopCalls; b->started = false; }
+static bool bkScanoutBusy(void *ctx, uint64_t) {
+    auto *b = static_cast<Backend *>(ctx);
+    ++b->busyCalls;
+    return b->busyResult;
+}
 static bool bkQueryFences(void *ctx, const native_dpu::SurfaceKey *, uint32_t, uint32_t *sub, uint32_t *ret, uint32_t *st) {
     auto *b = static_cast<Backend *>(ctx);
     ++b->fenceQueryCalls;
@@ -391,7 +408,7 @@ struct Display {
     bool isValidated(const OriginalLegacySwapRequest *r) const { if (!r) return false; for (auto *e : validated) if (e == r) return true; return false; }
     void validate(const OriginalLegacySwapRequest *r, bool isBlank = false) {
         if (isBlank) { gPanelBlanked = true; __atomic_store_n(&native_legacy_panel_off, 1u, __ATOMIC_RELEASE); }
-        else { const bool wb = gPanelBlanked; gPanelBlanked = false; if (wb) standbyRequested = false; __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE); if (wb) sheng_display_standby_notify(false); resumeSuspendedConfirmation(); }
+        else { const bool wb = gPanelBlanked; gPanelBlanked = false; if (!panelPowerOff) { if (wb) standbyRequested = false; __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE); if (wb) sheng_display_standby_notify(false); resumeSuspendedConfirmation(); } }
         for (auto &e : validated) if (!e) { e = r; return; }
     }
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
@@ -409,9 +426,31 @@ struct Display {
         return !(int(k) == shownSlot || int(k) == pendingSlot || int(k) == stagedSlot ||
                  snapshotPin.isPinnedSlot(int(k)) || (unconfirmedSlotMask & (1u << k)));
     }
-    int directSlot(OSObject *, IOMemoryDescriptor *) { return slotForSurface; }
+    unsigned directSlotCalls = 0;
+    bool failSecondDirectSlot = false;
+    bool changeBackingOnSecondDirectSlot = false;
+    unsigned gpuWroteCalls = 0;
+    int directSlot(OSObject *s, IOMemoryDescriptor *m) {
+        ++directSlotCalls;
+        if (failSecondDirectSlot && directSlotCalls >= 2) {
+            directSlots[slotForSurface].surface = nullptr;
+            directSlots[slotForSurface].memory = nullptr;
+            directSlots[slotForSurface].iova = 0;
+            directSlots[slotForSurface].physical = 0;
+            return -1;
+        }
+        directSlots[slotForSurface].surface = s;
+        directSlots[slotForSurface].memory = m;
+        if (changeBackingOnSecondDirectSlot && directSlotCalls >= 2) {
+            directSlots[slotForSurface].physical = 0x180002000ull;
+            directSlots[slotForSurface].ubwc.active = true;
+            directSlots[slotForSurface].ubwc.pixelPitch = 400;
+        }
+        return slotForSurface;
+    }
     bool gpuReady = true;
     bool gpuWrote(const OriginalLegacySwapRequest *req, const DirectSlot *slot, E1Snapshot *) {
+        ++gpuWroteCalls;
         const ActiveDpuBackend b = loadActiveDpuBackend();
         const NativeDpuBackendOps *dpuOps = (backendActive && b.ops && b.gen == backendStartedGen) ? b.ops : nullptr;
         if (dpuOps && dpuOps->querySurfaceFences && slot) {
@@ -448,7 +487,7 @@ struct Display {
             advanceQueueAfterCompletion(req, retired, rel.retireAllowKick);
         } else if (rel.rekick && !transferred) {
             if (canTimerKickNow()) kickSwapQueue();
-            else { pendingQueueKick = true; ensurePendingConfirmArmed(); }
+            else parkPendingKickIfWork();
         }
     }
     void runProductionStopRevoke() {
@@ -477,7 +516,9 @@ static void setupSwap(OriginalLegacySwapRequest &r, OSObject *surf, uint32_t id 
 }
 
 static void resetEnv(Display &d, bool withBackend = true) {
-    gNow = 1000000000ull; gWakeResult = true; gWakeCalls = 0; gStandbyOnCalls = 0; gStandbyOffCalls = 0;
+    gNow = 1000000000ull; gWakeResult = true; gWakeSetsMmioReady = false; gWakeCalls = 0; gStandbyOnCalls = 0; gStandbyOffCalls = 0; __atomic_store_n(&gScanoutReleasedCalls, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gStandbyWantOff, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gStandbyGatesMmio, 0u, __ATOMIC_RELEASE);
     gPanelBlanked = false;
     __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
@@ -497,8 +538,8 @@ static void resetEnv(Display &d, bool withBackend = true) {
     gBootMem.mapObj.va = gBootBuf; gBootMem.mapObj.pa = 0xb8000000ull; gBootMem.mapObj.len = sizeof(gBootBuf);
     gConsoleVideo = {0xb8000000ull, 400, 100, 50, 32, 0};
     gB = {}; gB2 = {};
-    gOps = {}; gOps.abiVersion = native_dpu::kBackendAbiVersion; gOps.structSize = sizeof(NativeDpuBackendOps); gOps.context = &gB; gOps.start = bkStart; gOps.canScanout = bkCan; gOps.present = bkPresent; gOps.pollLatched = bkPoll; gOps.scanoutReleased = bkReleased; gOps.stop = bkStop; gOps.querySurfaceFences = bkQueryFences;
-    gOps2 = {}; gOps2.abiVersion = native_dpu::kBackendAbiVersion; gOps2.structSize = sizeof(NativeDpuBackendOps); gOps2.context = &gB2; gOps2.start = bkStart; gOps2.canScanout = bkCan; gOps2.present = bkPresent; gOps2.pollLatched = bkPoll; gOps2.scanoutReleased = bkReleased; gOps2.stop = bkStop; gOps2.querySurfaceFences = bkQueryFences;
+    gOps = {}; gOps.abiVersion = native_dpu::kBackendAbiVersion; gOps.structSize = sizeof(NativeDpuBackendOps); gOps.context = &gB; gOps.start = bkStart; gOps.canScanout = bkCan; gOps.present = bkPresent; gOps.pollLatched = bkPoll; gOps.scanoutReleased = bkReleased; gOps.stop = bkStop; gOps.querySurfaceFences = bkQueryFences; gOps.scanoutBusy = bkScanoutBusy;
+    gOps2 = {}; gOps2.abiVersion = native_dpu::kBackendAbiVersion; gOps2.structSize = sizeof(NativeDpuBackendOps); gOps2.context = &gB2; gOps2.start = bkStart; gOps2.canScanout = bkCan; gOps2.present = bkPresent; gOps2.pollLatched = bkPoll; gOps2.scanoutReleased = bkReleased; gOps2.stop = bkStop; gOps2.querySurfaceFences = bkQueryFences; gOps2.scanoutBusy = bkScanoutBusy;
     if (withBackend) { native_dpu_register_backend(&gOps); }
     else { native_dpu_unregister_backend(&gOps); native_dpu_unregister_backend(&gOps2); }
     d = Display{}; d.mdp = d.regs; d.latchTimer = &d.timer; d.fenceTimer = &d.timer;
@@ -521,21 +562,30 @@ static void testFlipOutcomesAndPendingStride() {
     assert(d.flip(0x30000000u, 1200, &d.directSlots[2]) == Display::FlipOutcome::Busy);
     assert(d.pendingStride == 800 && d.shownStride == 400);
     assert(d.regs[Display::kCtlFlush / 4] == 0);
-    // After ownership: unsupported linear -> Busy, stopped backend -> Busy, unsupported UBWC -> Unsubmitted
+    // R5-I6 Case 1: After ownership: unsupported linear -> Busy, stopped backend (d.backendActive=false) -> Busy,
+    // unsupported UBWC -> Unsubmitted, and ZERO linear MMIO touches (kCtlFlush == 0) on every refusal
     gB.unlatched = false; gB.supported = false;
     assert(d.flip(0x20000000u, 400, &d.directSlots[1]) == Display::FlipOutcome::Busy);
-    gB.started = false;
+    assert(d.regs[Display::kCtlFlush / 4] == 0);
+    gB.started = false; d.backendActive = false;
     assert(d.flip(0x20000000u, 400, &d.directSlots[1]) == Display::FlipOutcome::Busy);
+    assert(d.regs[Display::kCtlFlush / 4] == 0);
     d.directSlots[1].ubwc.active = true; d.directSlots[1].ubwc.pixelPitch = 512;
     assert(d.flip(0x20000000u, 400, &d.directSlots[1]) == Display::FlipOutcome::Unsubmitted);
-    // Pre-ownership: unsupported UBWC -> Unsubmitted; active-but-idle backend refusing linear -> linear fallback
+    assert(d.regs[Display::kCtlFlush / 4] == 0);
+    // R5-I6 Case 2: Pre-ownership active-but-idle backend (backendActive=true, started=true, supported=false, !backendOwned)
+    // refuses UBWC (Unsubmitted), falls back to linear for non-UBWC, AND retires via latchTick() with pollCalls==0!
     resetEnv(d, true);
-    gB.supported = false; // active, started, !backendOwned
+    gB.supported = false;
     d.directSlots[1].ubwc.active = true; d.directSlots[1].ubwc.pixelPitch = 512;
     assert(d.flip(0x20000000u, 400, &d.directSlots[1]) == Display::FlipOutcome::Unsubmitted);
     d.directSlots[1].ubwc.active = false;
-    assert(d.flip(0x20000000u, 400, &d.directSlots[1]) == Display::FlipOutcome::Submitted);
-    assert(!d.lastFlipUsedBackend && d.regs[Display::kCtlFlush / 4] == 0x3u);
+    OriginalLegacySwapRequest rLin; setupSwap(rLin, &gSurf, 99);
+    d.queue = {&rLin}; d.validate(&rLin);
+    d.kickSwapQueue();
+    assert(d.latchRequest == &rLin && !d.latchUsedBackend && !d.backendOwned && d.regs[Display::kCtlFlush / 4] == 0x3u);
+    d.regs[Display::kCtlFlush / 4] = 0; gNow += 1000000ull; d.latchTick();
+    assert(!d.latchRequest && d.shownSlot == 1 && gCompleted.size() == 1 && gCompleted[0] == &rLin && gB.pollCalls == 0);
     // B5: backendStartDeferred with !displayMmioReady() must NEVER fall through to raw VIG/CTL MMIO
     resetEnv(d, true);
     d.backendActive = false; d.backendOwned = false; d.backendStartDeferred = true;
@@ -806,7 +856,8 @@ static void testRealStagingAndNoWakeOnFenceAndSnapshotEnd() {
 static void testConcurrentSeqlockWritersAndReplacement() {
     Display d; resetEnv(d, true);
     // Multi-threaded concurrent writers + readers under ASan/UBSan and -O2 TSan (B3)
-    // M3: Synchronized barrier startup + verify exact (ops, gen) publication consistency
+    // R5-M3: Synchronized barrier startup, keep writers active until reader observes >=100 consistent reads,
+    // and verify exact (gen, ops) publication identity via single-writer tagged parity!
     std::atomic<unsigned> ready{0};
     std::atomic<bool> go{false};
     std::atomic<bool> stop{false};
@@ -814,7 +865,7 @@ static void testConcurrentSeqlockWritersAndReplacement() {
     auto writer = [&](const NativeDpuBackendOps *ops) {
         ready.fetch_add(1, std::memory_order_release);
         while (!go.load(std::memory_order_acquire)) {}
-        for (int i = 0; i < 4000; ++i) {
+        for (int i = 0; i < 4000 || reads.load(std::memory_order_relaxed) < 100; ++i) {
             native_dpu_register_backend(ops);
             if ((i & 7) == 0) native_dpu_unregister_backend(ops);
         }
@@ -840,7 +891,27 @@ static void testConcurrentSeqlockWritersAndReplacement() {
     w1.join(); w2.join();
     stop.store(true, std::memory_order_relaxed);
     reader.join();
-    assert(reads.load() > 0);
+    assert(reads.load() >= 100);
+    {
+        const uint64_t baseGen = loadActiveDpuBackend().gen;
+        std::atomic<bool> pairDone{false};
+        std::atomic<uint64_t> pairReads{0};
+        std::thread pw([&]() {
+            for (int i = 0; i < 2000 || pairReads.load(std::memory_order_relaxed) < 100; ++i) {
+                native_dpu_register_backend((i & 1) == 0 ? &gOps : &gOps2);
+            }
+            pairDone.store(true, std::memory_order_release);
+        });
+        while (!pairDone.load(std::memory_order_acquire)) {
+            const ActiveDpuBackend b = loadActiveDpuBackend();
+            if (b.contended || b.gen <= baseGen) continue;
+            const uint64_t delta = b.gen - baseGen;
+            assert(b.ops == ((delta & 1ull) ? &gOps : &gOps2));
+            pairReads.fetch_add(1, std::memory_order_relaxed);
+        }
+        pw.join();
+        assert(pairReads.load() >= 100);
+    }
 
     // Unstarted replacement backend rejected by flip(), gpuWrote(), and scanoutReleased() (B4 + I5)
     resetEnv(d, true);
@@ -891,7 +962,9 @@ static void testStopAndStartDirectProtectionAndAsleepStart() {
     assert((d.unconfirmedSlotMask & ((1u << 1) | (1u << 2))) == ((1u << 1) | (1u << 2)));
     assert(d.backendOwned);
 
-    // B3: startDirect() must preserve bootScanoutUncertain across restart (snapshots remain blocked)
+    // R6-M1: Restore directOn=true with valid shownSlot, shownStride, bootMapping so !snapshotBeginAllowed()
+    // is proven specifically by bootScanoutUncertain, then verify acceptance after a confirmed latch!
+    d.directOn = true; d.shownSlot = 0; d.shownStride = 400; d.bootMapping = &gBootMem.mapObj;
     assert(d.bootScanoutUncertain && !d.snapshotBeginAllowed());
 
     // Once display wakes, resumeSuspendedConfirmation() starts the deferred backend cleanly!
@@ -899,17 +972,23 @@ static void testStopAndStartDirectProtectionAndAsleepStart() {
     gB.mmioTrap = false;
     d.applyPowerStateLocked(1);
     assert(d.backendActive && !d.backendStartDeferred && gB.startCalls == 1 && d.backendStartedGen == loadActiveDpuBackend().gen);
+    gB.unlatched = false;
+    OriginalLegacySwapRequest rConf; setupSwap(rConf, &gSurf, 44);
+    d.slotForSurface = 3; d.queue = {&rConf}; d.validate(&rConf);
+    d.kickSwapQueue();
+    gB.latched = true; gNow += 1000000ull; d.latchTick();
+    assert(!d.bootScanoutUncertain && d.snapshotBeginAllowed());
 
-    // B4 + I2: stop() when directBoot==true and backendActive==true invalidates directBoot=false (mixer detached),
-    // and startDirect() republishes cached scanout slot anchors!
+    // B4 + I2 + R6-M2: stop() when directBoot==true and backendActive==true invalidates directBoot=false (mixer detached),
+    // and startDirect() republishes cached >4GiB 64-bit scanout slot anchors without truncation!
     resetEnv(d, true);
     d.directBoot = true; d.shownSlot = -1; d.pendingSlot = -1;
-    d.directSlots[1].surface = &gSurf; d.directSlots[1].anchorPhysical = 0x12340000u;
+    d.directSlots[1].surface = &gSurf; d.directSlots[1].anchorPhysical = 0x180001000ull;
     d.runProductionStopRevoke();
     assert(gB.stopCalls == 1 && !d.directBoot && gScanoutSlots[1] == 0);
     d.runProductionStartDirectInit();
-    assert(gScanoutSlots[1] == 0x12340000u); // I2 republished!
-    assert(!d.directBoot);                   // B4 forces fresh boot flip on restart!
+    assert(gScanoutSlots[1] == 0x180001000ull); // I2 + R6-M2 64-bit republished!
+    assert(!d.directBoot);                       // B4 forces fresh boot flip on restart!
     std::puts("PASS production stop()/startDirect() slot protection, B3 uncertainty, B4 directBoot invalidation, B5 asleep start, I2 republish");
 }
 
@@ -1157,6 +1236,185 @@ static void testRound5OrderingParkingEmptyQueueCopyPrefillAndRestoredRegressions
     std::puts("PASS Round 5 B1/B2/I4/I5/M2 and all restored 613996ad regressions");
 }
 
+static void testRound6AllBlockingImportantAndRestoredGaps() {
+    Display d;
+
+    // R6-B1a: Stateful Sheng standby mock (wantOff gates mmio_ready): PM-on encountering parked blank
+    // must call sheng_display_standby_notify(false) to clear wantOff so consumePendingQueueKick() does not spin!
+    if (&sheng_display_standby_mmio_ready) {
+        resetEnv(d, true);
+        __atomic_store_n(&gStandbyGatesMmio, 1u, __ATOMIC_RELEASE);
+        OriginalLegacySwapRequest b1; setupSwap(b1, nullptr, 101);
+        d.queue = {&b1}; d.validate(&b1, true);
+        d.applyPowerStateLocked(0);
+        assert(__atomic_load_n(&gStandbyWantOff, __ATOMIC_ACQUIRE) == 1u);
+        assert(!sheng_display_standby_mmio_ready());
+        d.kickSwapQueue();
+        assert(d.pendingQueueKick && gWakeCalls == 0);
+        const unsigned offBefore = gStandbyOffCalls;
+        d.applyPowerStateLocked(1);
+        assert(gStandbyOffCalls == offBefore + 1);
+        assert(__atomic_load_n(&gStandbyWantOff, __ATOMIC_ACQUIRE) == 0u);
+        assert(d.backendBootConfirmPending && !d.pendingQueueKick);
+        gB.latched = true; gNow += 1000000ull; d.latchTick();
+        assert(d.directBoot && gCompleted.size() == 1 && d.standbyRequested &&
+               __atomic_load_n(&gStandbyWantOff, __ATOMIC_ACQUIRE) == 1u);
+    }
+
+    // R6-B1b: Consecutive blanks: blank #1 sets standbyRequested=true; blank #2 fast-completes without waking
+    // when directBoot && bootPreFilledBlack, or wakes & completes cleanly if bootPreFilledBlack==false!
+    resetEnv(d, true);
+    OriginalLegacySwapRequest blk1, blk2, blk3;
+    setupSwap(blk1, nullptr, 102); setupSwap(blk2, nullptr, 103); setupSwap(blk3, nullptr, 104);
+    d.queue = {&blk1}; d.validate(&blk1, true);
+    d.kickSwapQueue();
+    gB.latched = true; gNow += 1000000ull; d.latchTick();
+    assert(d.directBoot && d.bootPreFilledBlack && d.standbyRequested && gCompleted.size() == 1);
+    const unsigned wakesAfterBlk1 = gWakeCalls;
+    d.queue = {&blk2}; d.validate(&blk2, true);
+    d.kickSwapQueue();
+    assert(gWakeCalls == wakesAfterBlk1);
+    assert(gCompleted.size() == 2 && gCompleted[1] == &blk2 && d.standbyRequested && !d.pendingQueueKick);
+    d.bootPreFilledBlack = false;
+    d.queue = {&blk3}; d.validate(&blk3, true);
+    d.kickSwapQueue();
+    assert(gWakeCalls == wakesAfterBlk1 + 1);
+    assert(gCompleted.size() == 3 && gCompleted[2] == &blk3 && d.bootPreFilledBlack && d.standbyRequested);
+
+    // R6-B2: directToBoot() returning BootTransition::Failed on linear Unsubmitted fails swap cleanly
+    if (&sheng_display_standby_mmio_ready) {
+        resetEnv(d, false);
+        __atomic_store_n(&gTestMmioReady, 0u, __ATOMIC_RELEASE);
+        OriginalLegacySwapRequest blkFail, copyFail;
+        setupSwap(blkFail, nullptr, 105); setupSwap(copyFail, &gSurf, 106, false);
+        d.queue = {&blkFail}; d.validate(&blkFail, true);
+        d.kickSwapQueue();
+        assert(!d.transferred && !d.backendFlipDeferred && !d.backendBootConfirmPending);
+        assert(gCompleted.size() == 1 && gCompleted[0] == &blkFail && gCompletedTimes[0] == 0);
+        d.queue = {&copyFail}; d.validate(&copyFail, false);
+        d.kickSwapQueue();
+        assert(!d.transferred && !d.backendFlipDeferred && !d.backendBootConfirmPending);
+        assert(gCompleted.size() == 2 && gCompleted[1] == &copyFail && gCompletedTimes[0] == 0);
+    }
+
+    // R6-B3a: Post-wake UBWC remapping failure (reslot < 0) fails cleanly without submitting cleared slot
+    resetEnv(d, true);
+    d.backendActive = false; d.backendStartedGen = 0; d.backendStartDeferred = true;
+    d.displayAwakeConfirmed = false;
+    __atomic_store_n(&gTestMmioReady, 0u, __ATOMIC_RELEASE);
+    gWakeSetsMmioReady = true;
+    d.failSecondDirectSlot = true;
+    OriginalLegacySwapRequest rReslotFail; setupSwap(rReslotFail, &gSurf, 107);
+    d.queue = {&rReslotFail}; d.validate(&rReslotFail);
+    d.kickSwapQueue();
+    assert(d.directSlotCalls == 2 && gB.presentCalls == 0 && !d.latchRequest && !d.transferred);
+    assert(gCompleted.size() == 1 && gCompleted[0] == &rReslotFail && gCompletedTimes[0] == 0);
+
+    // R6-B3b: Post-wake UBWC remapping that changes backing re-runs gpuWrote() before flip
+    resetEnv(d, true);
+    d.backendActive = false; d.backendStartedGen = 0; d.backendStartDeferred = true;
+    d.displayAwakeConfirmed = false;
+    __atomic_store_n(&gTestMmioReady, 0u, __ATOMIC_RELEASE);
+    gWakeSetsMmioReady = true;
+    d.changeBackingOnSecondDirectSlot = true;
+    OriginalLegacySwapRequest rReslotOk; setupSwap(rReslotOk, &gSurf, 108);
+    d.queue = {&rReslotOk}; d.validate(&rReslotOk);
+    d.kickSwapQueue();
+    assert(d.directSlotCalls == 2 && d.gpuWroteCalls == 2 && d.latchRequest == &rReslotOk);
+
+    // R6-B4: native_dpu_scanout_busy() conservatively returns true on contention (odd gDpuBackendSeq)
+    // and native_dpu_unregister_backend() notifies native_adreno_scanout_released()
+    resetEnv(d, true);
+    gB.busyResult = false;
+    assert(!native_dpu_scanout_busy(0x1000ull));
+    assert(gB.busyCalls == 1);
+    __atomic_store_n(&gDpuBackendSeq, 1ull, __ATOMIC_RELEASE);
+    assert(native_dpu_scanout_busy(0x1000ull) == true);
+    assert(gB.busyCalls == 1);
+    __atomic_store_n(&gDpuBackendSeq, 2ull, __ATOMIC_RELEASE);
+    const unsigned relBefore = __atomic_load_n(&gScanoutReleasedCalls, __ATOMIC_RELAXED);
+    native_dpu_unregister_backend(&gOps);
+    assert(__atomic_load_n(&gScanoutReleasedCalls, __ATOMIC_RELAXED) == relBefore + 1);
+
+    // R6-I1: Contended startDirect() sets backendStartDeferred=true; contended flip() returns Busy WITHOUT setting backendOwned=true
+    resetEnv(d, true);
+    d.backendActive = false; d.backendOwned = false; d.backendStartDeferred = false;
+    __atomic_store_n(&gDpuBackendSeq, 3ull, __ATOMIC_RELEASE);
+    d.runProductionStartDirectInit();
+    assert(d.backendStartDeferred && !d.backendActive);
+    d.backendStartDeferred = false; d.backendOwned = false;
+    OriginalLegacySwapRequest rCont; setupSwap(rCont, &gSurf, 109);
+    d.queue = {&rCont}; d.validate(&rCont);
+    d.kickSwapQueue();
+    assert(d.backendFlipDeferred && d.lastFlipContended && !d.backendOwned);
+    __atomic_store_n(&gDpuBackendSeq, 4ull, __ATOMIC_RELEASE);
+
+    // R6-I2: Copy-only display (directOn == false) parked during PM-off recovers on PM-on
+    resetEnv(d, false);
+    d.directOn = false; d.directBoot = true;
+    OriginalLegacySwapRequest rCopyOnly; setupSwap(rCopyOnly, &gSurf, 110, false);
+    d.queue = {&rCopyOnly}; d.validate(&rCopyOnly);
+    d.applyPowerStateLocked(0);
+    __atomic_store_n(&gTestMmioReady, 0u, __ATOMIC_RELEASE);
+    d.kickSwapQueue();
+    assert(d.pendingQueueKick && gCompleted.empty());
+    __atomic_store_n(&gTestMmioReady, 1u, __ATOMIC_RELEASE);
+    d.applyPowerStateLocked(1);
+    assert(!d.pendingQueueKick && gCompleted.size() == 1 && gCompleted[0] == &rCopyOnly);
+
+    // R6-I4: Superseded deferred flip when queue becomes empty must NOT set pendingQueueKick or spin 10ms timer
+    resetEnv(d, true);
+    gB.unlatched = true;
+    OriginalLegacySwapRequest rSup; setupSwap(rSup, &gSurf, 111);
+    d.queue = {&rSup}; d.validate(&rSup);
+    d.kickSwapQueue();
+    assert(d.backendFlipDeferred);
+    d.queue.clear();
+    d.applyPowerStateLocked(0);
+    __atomic_store_n(&gTestMmioReady, 0u, __ATOMIC_RELEASE);
+    const unsigned armsSup = d.timer.arms;
+    gNow += 1000000ull; d.latchTick();
+    assert(!d.backendFlipDeferred && !d.pendingQueueKick && d.timer.arms == armsSup);
+
+    // R6-I5: Blank pre-fill failure goes through failUnshownSwap() terminal completion
+    resetEnv(d, true);
+    gFillFail = true;
+    OriginalLegacySwapRequest rBlkFillFail; setupSwap(rBlkFillFail, nullptr, 112);
+    d.queue = {&rBlkFillFail}; d.validate(&rBlkFillFail, true);
+    d.kickSwapQueue();
+    assert(gFillCalls == 1 && gB.presentCalls == 0 && gCompleted.size() == 1 && gCompleted[0] == &rBlkFillFail && gCompletedTimes[0] == 0);
+
+    // R5-I6 Case 4: Deferred busy-retry with sleeping==0 && !panelPowerOff && !mmio_ready() fails cleanly without waitDisplayAwake()
+    if (&sheng_display_standby_mmio_ready) {
+        resetEnv(d, true);
+        gB.unlatched = true;
+        OriginalLegacySwapRequest rDef; setupSwap(rDef, &gSurf, 113);
+        d.queue = {&rDef}; d.validate(&rDef);
+        d.kickSwapQueue();
+        assert(d.backendFlipDeferred);
+        __atomic_store_n(&gTestMmioReady, 0u, __ATOMIC_RELEASE);
+        assert(sheng_system_sleeping == 0 && !d.panelPowerOff);
+        const unsigned wakesC4 = gWakeCalls;
+        gNow += 1000000ull; d.latchTick();
+        assert(gWakeCalls == wakesC4 && !d.backendFlipDeferred && gCompleted.size() == 1 && gCompleted[0] == &rDef && gCompletedTimes[0] == 0);
+    }
+
+    // R5-I6 Case 7: Staged busy -> platform sleep -> latchTick() fails cleanly without waitDisplayAwake()
+    resetEnv(d, true);
+    gB.unlatched = true;
+    OriginalLegacySwapRequest rStBusy; setupSwap(rStBusy, &gSurf, 114);
+    d.queue = {&rStBusy}; d.validate(&rStBusy);
+    d.stagedRequest = &rStBusy; d.stagedSlot = 1; d.stagedStride = 400; d.stagedReady = true;
+    d.flipStagedNow();
+    assert(d.backendFlipDeferred && d.backendFlipRequest == &rStBusy);
+    sheng_system_sleeping = 1;
+    const unsigned wakesC7 = gWakeCalls;
+    gNow += 1000000ull; d.latchTick();
+    assert(gWakeCalls == wakesC7 && !d.backendFlipDeferred && gCompleted.size() == 1 && gCompleted[0] == &rStBusy && gCompletedTimes[0] == 0);
+
+    std::puts("PASS Round 6 B1/B2/B3/B4, I1/I2/I4/I5, and R5-I6 Cases 4 & 7");
+}
+
 int main() {
     testFlipOutcomesAndPendingStride();
     testLinearFallbackTimeoutAndBootConfirm();
@@ -1172,6 +1430,7 @@ int main() {
     testCopyBootTimeoutCancelAndBootScanoutUncertain();
     testStaleFenceWakeAndBootConfirmSurvivesAndSnapshotCancel();
     testRound5OrderingParkingEmptyQueueCopyPrefillAndRestoredRegressions();
+    testRound6AllBlockingImportantAndRestoredGaps();
     return 0;
 }
 '''
