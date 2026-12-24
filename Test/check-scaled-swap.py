@@ -297,7 +297,8 @@ struct Display {
         ++gC.gpuWroteCalls;
         return gC.gpuReady;
     }
-    bool backendFlipDeferred = false, backendBootConfirmPending = false;
+    bool backendFlipDeferred = false, backendFlipBoot = false, backendBootConfirmPending = false;
+    void resumeSuspendedConfirmation() {}
     bool panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = true, bootCallerResuming = false;
     enum class FlipOutcome : uint8_t { Submitted, Busy, Unsubmitted };
     enum class BootCaller : uint8_t { None, Blank, Copy };

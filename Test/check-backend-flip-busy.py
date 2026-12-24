@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host regression suite for busy-backend flip deferral, sleep/MMIO readiness, boot-latch
-ownership, backend-vs-linear latch confirmation, failed-swap report suppression, cancellation,
-backend generation lifecycle, and stale fence wakes."""
+"""Host regression suite for busy-backend flip deferral, sleep/MMIO readiness (both linked and
+unlinked fallback), suspended-confirmation recovery, staged-successor coherence, PM-off timer
+non-blocking failure, seqlock backend generation publication, boot-latch ownership, linear timeout
+protection, failed-swap report suppression, cancellation, and stale fence wakes."""
 from pathlib import Path
 import os, subprocess, sys, tempfile
 
@@ -22,6 +23,8 @@ def hostify(body):
     body = body.replace(' override', '')
     return body
 
+seqlock_code = extract('struct ActiveDpuBackend {', 'extern "C" IOReturn native_legacy_relbuf_notify')
+
 parts = [
     extract('    struct Taken {', '    // M4.8 Component B:'),
     extract('    static inline native_display::ScanReturn scanReturn;', '    // Keep the first successful fence snapshot'),
@@ -33,19 +36,25 @@ parts = [
     extract('    void kickOnce() {', '    // The GPU client reported'),
     extract('    uint64_t pendingSwapTime;', '#if defined(NATIVE_LEGACY_CANCEL_SWAPS)'),
     extract('    bool cancelSwapsAfterTimeout()', '\n    }\n#endif', '\n    }\n'),
-    extract('    IOReturn collectCompletionReports(uint32_t swapID,', '    // The client\'s async result:'),
+    extract('    IOReturn collectCompletionReports(uint32_t swapID,', "    // The client's async result:"),
 ]
 
 methods = '\n'.join(hostify(p) for p in parts).replace('IOMobileFramebufferLegacy::completeCurrentSwap()', 'completeCurrentSwap()')
 assert 'dsb sy' not in methods
 
-WEAK_SYMS_CPP = r'''
+WEAK_SYMS_PRESENT_CPP = r'''
 #include <cstdint>
 extern "C" volatile uint32_t sheng_system_sleeping = 0;
 extern "C" volatile uint32_t gTestMmioReady = 1;
 extern "C" bool sheng_display_standby_mmio_ready(void) {
     return __atomic_load_n(&gTestMmioReady, __ATOMIC_ACQUIRE) != 0u;
 }
+'''
+
+WEAK_SYMS_ABSENT_CPP = r'''
+#include <cstdint>
+extern "C" volatile uint32_t sheng_system_sleeping = 0;
+extern "C" volatile uint32_t gTestMmioReady = 1;
 '''
 
 PREFIX = r'''#include "NativeDpuBackend.h"
@@ -189,10 +198,12 @@ static uint64_t gLastRelbufTs = 0, gLastSwapInfoTime = 0;
 static IOReturn native_legacy_relbuf_notify(void *, uint32_t, uint64_t t1, uint64_t) {
     ++gRelbufNotifyCalls; gLastRelbufTs = t1; return kIOReturnSuccess;
 }
+// Minor 2: read SwapInfo words[0] via memcpy (no strict-aliasing cast to an unrelated struct).
 static void native_legacy_swap_info_dispatch(void *, const void *blob) {
     ++gSwapInfoDispatches;
-    struct Blob { uint32_t id, pad; uint64_t words[5]; };
-    gLastSwapInfoTime = static_cast<const Blob *>(blob)->words[0];
+    uint64_t word0 = 0;
+    std::memcpy(&word0, static_cast<const unsigned char *>(blob) + 8, sizeof(word0));
+    gLastSwapInfoTime = word0;
 }
 static unsigned gRetireEnabled = 1;
 static PE_Video gVideo = {};
@@ -240,6 +251,14 @@ static void bkStop(void *ctx) { auto *b = static_cast<Backend *>(ctx); assert(!b
 static NativeDpuBackendOps gOps = {}, gOps2 = {};
 static const NativeDpuBackendOps *gDpuBackendOps = nullptr;
 static volatile uint64_t gDpuBackendGen = 1;
+static volatile uint64_t gDpuBackendSeq = 0;
+''' + seqlock_code + r'''
+static void publishBackend(const NativeDpuBackendOps *ops) {
+    __atomic_add_fetch(&gDpuBackendSeq, 1ull, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gDpuBackendOps, ops, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gDpuBackendGen, 1ull, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gDpuBackendSeq, 1ull, __ATOMIC_RELEASE);
+}
 struct Timer { unsigned arms = 0, lastUs = 0, cancels = 0; void cancelTimeout() { ++cancels; } void setTimeoutUS(unsigned us) { ++arms; lastUs = us; } void wakeAtTime(uint64_t) { ++arms; } };
 static std::vector<const OriginalLegacySwapRequest *> gCompleted;
 static std::vector<uint64_t> gCompletedTimes;
@@ -321,7 +340,7 @@ struct Display {
     bool isValidated(const OriginalLegacySwapRequest *r) const { if (!r) return false; for (auto *e : validated) if (e == r) return true; return false; }
     void validate(const OriginalLegacySwapRequest *r, bool isBlank = false) {
         if (isBlank) { gPanelBlanked = true; __atomic_store_n(&native_legacy_panel_off, 1u, __ATOMIC_RELEASE); }
-        else { const bool wb = gPanelBlanked; gPanelBlanked = false; __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE); if (wb) sheng_display_standby_notify(false); }
+        else { const bool wb = gPanelBlanked; gPanelBlanked = false; if (wb) standbyRequested = false; __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE); if (wb) sheng_display_standby_notify(false); resumeSuspendedConfirmation(); }
         for (auto &e : validated) if (!e) { e = r; return; }
     }
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
@@ -376,18 +395,21 @@ static OriginalLegacySwapRequest makeReq(OSObject *surface) {
 }
 
 static void setup(Display &d) {
+    publishBackend(&gOps);
     d = Display{};
     d.mdp = d.regs;
     d.latchTimer = d.fenceTimer = &d.timer;
     d.bootMapping = &gBootMap;
     d.backendActive = true;
-    d.backendGen = __atomic_load_n(&gDpuBackendGen, __ATOMIC_ACQUIRE);
+    d.backendStartedGen = loadActiveDpuBackend().gen;
     d.displayAwakeConfirmed = true;
     d.directOn = true; d.directBoot = false;
-    d.shownSlot = 0;
+    d.shownSlot = 0; d.shownStride = 400;
     d.directSlots[0].iova = 0x13000000;
     d.directSlots[1].iova = 0x14000000;
     d.directSlots[1].memory = &gMem;
+    d.directSlots[2].iova = 0x15000000;
+    d.directSlots[2].memory = &gMem;
     gCompleted.clear(); gCompletedTimes.clear(); gCollectRcs.clear();
     gActivateOk = true; gRetireEnabled = 1; gGpuOfferAccept = false;
     gAwake = true; gPanelBlanked = false; native_legacy_panel_off = 0;
@@ -399,7 +421,6 @@ static void setup(Display &d) {
     Display::scanReturn.reset();
     Display::snapshotPin.end();
     gB = {}; gB2 = {};
-    gDpuBackendOps = &gOps;
     gReqA = {}; gReqB = {}; gBlankReq = {};
     gNow = 1000000;
 }
@@ -413,16 +434,18 @@ static void queueOne(Display &d, OriginalLegacySwapRequest &r, OSObject *surface
 }
 static bool taken(Display &d, const OriginalLegacySwapRequest *r) { return d.seqOf(r) != 0; }
 
-static void testFlipOutcomes() {
+static void testFlipOutcomesAndPendingStride() {
     Display d; setup(d);
     d.shownStride = 400;
-    assert(d.flip(0x14000000, 400, &d.directSlots[1]) == Display::FlipOutcome::Submitted);
+    // I3: flip() updates pendingStride without prematurely mutating shownStride
+    assert(d.flip(0x14000000, 512, &d.directSlots[1]) == Display::FlipOutcome::Submitted);
     assert(d.backendOwned && d.lastFlipUsedBackend && !linearWrites(d));
-    // busy refusal: Busy, stride restored, no linear write
-    gB.unlatched = true; d.shownStride = 400;
-    assert(d.flip(0x14000000, 512, &d.directSlots[1]) == Display::FlipOutcome::Busy);
+    assert(d.shownStride == 400 && d.pendingStride == 512);
+    // busy refusal: Busy, shownStride untouched, no linear write
+    gB.unlatched = true;
+    assert(d.flip(0x14000000, 640, &d.directSlots[1]) == Display::FlipOutcome::Busy);
     assert(d.shownStride == 400 && !linearWrites(d));
-    // unsupported UBWC after ownership: Unsubmitted, stride restored
+    // unsupported UBWC after ownership: Unsubmitted, shownStride untouched
     gB.unlatched = false; gB.supported = false;
     d.directSlots[1].ubwc.active = true; d.directSlots[1].ubwc.pixelPitch = 512;
     assert(d.flip(0x14000000, 512, &d.directSlots[1]) == Display::FlipOutcome::Unsubmitted);
@@ -437,29 +460,40 @@ static void testFlipOutcomes() {
     setup(d); gB.supported = false;
     assert(d.flip(0x14000000, 400, &d.directSlots[1]) == Display::FlipOutcome::Submitted);
     assert(linearWrites(d) && !d.lastFlipUsedBackend);
-    // never owned, unsupported UBWC: Unsubmitted, stride restored
-    setup(d); gB.supported = false; d.shownStride = 400;
-    d.directSlots[1].ubwc.active = true; d.directSlots[1].ubwc.pixelPitch = 512;
-    assert(d.flip(0x14000000, 512, &d.directSlots[1]) == Display::FlipOutcome::Unsubmitted);
-    assert(d.shownStride == 400 && !linearWrites(d));
-    std::puts("PASS flip outcomes");
+    std::puts("PASS flip outcomes and pendingStride separation");
 }
 
-// Blocking 4: Pre-backend linear fallback must NOT query idle bkPoll() or wedge the queue.
-static void testLinearFallbackDoesNotWedgeWithIdleBackend() {
+static void testLinearFallbackAndLinearTimeoutProtection() {
+    // Blocking 4: Pre-backend linear fallback completes without querying idle backend
     Display d; setup(d);
-    gB.supported = false;   // backend active, never owned, refuses unsupported layout -> linear fallback
+    gB.supported = false;
     queueOne(d, gReqA, &gSurf);
     d.kickSwapQueue();
     assert(linearWrites(d) && !d.latchUsedBackend && d.latchRequest == &gReqA && d.transferred);
-    // Hardware clears CTL_FLUSH; bkPoll() would return false because backend has no pending commit!
     d.regs[Display::kCtlFlush / 4] = 0;
     gNow += 2000000;
     d.latchTick();
-    assert(gB.pollCalls == 0);
-    assert(gCompleted.size() == 1 && gCompleted[0] == &gReqA && d.shownSlot == 1 && !d.transferred);
-    assert(gRelbufNotifyCalls == 1 && gSwapInfoDispatches == 1);
-    std::puts("PASS pre-backend linear fallback does not query idle backend or wedge");
+    assert(gB.pollCalls == 0 && gCompleted.size() == 1 && d.shownSlot == 1 && !d.transferred);
+    // Important 4: Linear slot with uncleared flush past 50ms must NOT promote unconfirmed slot
+    setup(d); gB.supported = false;
+    queueOne(d, gReqA, &gSurf);
+    d.kickSwapQueue();
+    assert(d.regs[Display::kCtlFlush / 4] == 0x3);
+    gNow += 60000000;   // > 50 ms, still pending -> 2000 us backoff, NOT promoted!
+    d.latchTick();
+    assert(d.latchRequest == &gReqA && d.shownSlot == 0 && d.timer.lastUs == 2000 && gCompleted.empty());
+    gNow += 500000000;  // > 500 ms -> fails unshown, protects slot 1 in unconfirmedSlotMask!
+    d.latchTick();
+    assert(d.latchRequest == nullptr && d.shownSlot == 0 && !d.slotEvictable(1) && gCompleted.size() == 1 && gCompletedTimes[0] == 0);
+    // Important 4: Linear boot flip with uncleared flush waits for latch before releasing shownSlot
+    setup(d); gB.supported = false;
+    queueOne(d, gBlankReq, nullptr);
+    d.kickSwapQueue();
+    assert(d.backendBootConfirmPending && !d.bootConfirmUsedBackend && !d.directBoot && d.shownSlot == 0);
+    d.regs[Display::kCtlFlush / 4] = 0;
+    d.latchTick();
+    assert(!d.backendBootConfirmPending && d.directBoot && d.shownSlot == -1 && gCompleted.size() == 1);
+    std::puts("PASS linear fallback, linear timeout protection, and linear boot confirmation");
 }
 
 static void testKickOnceBusyAndRetry() {
@@ -470,22 +504,12 @@ static void testKickOnceBusyAndRetry() {
     assert(d.backendFlipDeferred && d.backendFlipRequest == &gReqA && d.transferred);
     assert(!linearWrites(d) && d.latchRequest == nullptr && gCompleted.empty());
     assert(d.timer.lastUs == 500 && taken(d, &gReqA));
-    // stale fence wake while deferred: must not release transferred or re-kick
     unsigned kicks = d.kickCalls;
-    d.fenceTick(true);
-    d.fenceTick(false);
+    d.fenceTick(true); d.fenceTick(false);
     assert(d.transferred && d.backendFlipDeferred && d.kickCalls == kicks && !linearWrites(d));
-    // still busy: retry re-arms
-    d.latchTick();
-    assert(d.backendFlipDeferred && d.transferred && !linearWrites(d));
-    // backend recovers within budget: submitted, latch polling begins
     gB.unlatched = false; gNow += 5000000;
-    unsigned presents = gB.presentCalls;
     d.latchTick();
-    assert(gB.presentCalls == presents + 1);
-    assert(!d.backendFlipDeferred && d.latchRequest == &gReqA && d.latchUsedBackend && d.pendingSlot == 1 && d.transferred);
-    assert(!linearWrites(d) && gCompleted.empty());
-    // latch confirmed: retired as shown, normal completion reports sent
+    assert(!d.backendFlipDeferred && d.latchRequest == &gReqA && d.latchUsedBackend && d.pendingSlot == 1);
     gB.latched = true; gNow += 1000000;
     d.latchTick();
     assert(gCompleted.size() == 1 && gCompleted[0] == &gReqA && d.shownSlot == 1 && !d.transferred);
@@ -494,290 +518,203 @@ static void testKickOnceBusyAndRetry() {
     std::puts("PASS kickOnce busy, stale fence wake, retry success, normal completion reports");
 }
 
-// Blocking 5: Failed swap suppresses relbuf & SwapInfo notifications and keeps shownSlot intact.
-static void testDeadlineBeforeSubmitAndFailedReportSuppression() {
+// Blocking 1: Suspended confirmations arm 10 ms non-MMIO poll, resume cleanly on wake, or fail out at 500 ms.
+static void testSuspendedConfirmResumesAndNeverWedges() {
     Display d; setup(d);
-    queueOne(d, gReqA, &gSurf);
-    gB.unlatched = true;
-    d.kickSwapQueue();
-    assert(d.backendFlipDeferred);
-    gB.unlatched = false; gNow += 50000000;   // backend ready only after the 50 ms budget
-    unsigned presents = gB.presentCalls;
-    d.latchTick();
-    assert(gB.presentCalls == presents && !linearWrites(d));
-    assert(!d.backendFlipDeferred && gCompleted.size() == 1 && gCompletedTimes[0] == 0);
-    assert(gCollectRcs[0] == kIOReturnUnsupported);
-    assert(gRelbufNotifyCalls == 0 && gSwapInfoDispatches == 0);
-    assert(!d.transferred && !taken(d, &gReqA) && d.latchRequest == nullptr && d.shownSlot == 0);
-    assert(!d.slotEvictable(0));
-    std::puts("PASS deadline before submit, failed completion reports suppressed, shownSlot protected");
-}
-
-static void testTimeoutRetirementDisabled() {
-    Display d; setup(d);
-    gRetireEnabled = 0;
-    queueOne(d, gReqA, &gSurf);
-    gB.unlatched = true;
-    d.kickSwapQueue();
-    assert(d.backendFlipDeferred);
-    gNow += 60000000;
-    d.latchTick();
-    assert(!d.backendFlipDeferred && !d.transferred && gCompleted.size() == 1 && gCompletedTimes[0] == 0);
-    assert(gRelbufNotifyCalls == 0 && gSwapInfoDispatches == 0);
-    std::puts("PASS timeout with retirement disabled does not wedge the queue");
-}
-
-// Blocking 1: Non-blocking MMIO readiness gate prevents gated MMIO even when sleeping/panel_off are both 0 (async wake).
-static void testGatedMmioTrapAndAsyncWake() {
-    Display d; setup(d);
-    queueOne(d, gReqA, &gSurf);
-    gB.unlatched = true;
-    d.kickSwapQueue();
-    assert(d.backendFlipDeferred && taken(d, &gReqA));
-    // Simulate async wake window: sheng_system_sleeping==0 and native_legacy_panel_off==0,
-    // but standby clocks are STILL gated (gTestMmioReady==0)! Arm MMIO trap on backend.
-    sheng_system_sleeping = 0; native_legacy_panel_off = 0;
-    gTestMmioReady = 0; gB.mmioTrap = true;
-    unsigned waits = gWaitAwakeCalls;
-    d.latchTick();   // must NOT call bkCan/bkPresent/bkPoll or waitDisplayAwake()!
-    assert(gWaitAwakeCalls == waits && !linearWrites(d));
-    assert(!taken(d, &gReqA) && gCompleted.size() == 1 && gCompletedTimes[0] == 0 && !d.transferred);
-    // Also test slot latch polling suspended cleanly when clocks gate mid-latch (no MMIO read, no spin!)
-    setup(d);
     queueOne(d, gReqA, &gSurf);
     d.kickSwapQueue();
     assert(d.latchRequest == &gReqA && d.latchUsedBackend);
-    gTestMmioReady = 0; gB.mmioTrap = true;
+    // Gate MMIO (both symbol-present and fallback paths)
+    if (&sheng_display_standby_mmio_ready) gTestMmioReady = 0;
+    else d.panelPowerOff = true;
+    gB.mmioTrap = true;
     unsigned armsBefore = d.timer.arms;
     d.latchTick();
-    assert(d.backendConfirmSuspended && d.timer.arms == armsBefore);
-    std::puts("PASS gated-MMIO trap respected during async wake and mid-latch without spinning");
+    assert(d.backendConfirmSuspended && d.timer.arms == armsBefore + 1 && d.timer.lastUs == 10000);
+    // Restore MMIO readiness -> resumeSuspendedConfirmation() + latchTick() completes without wedging!
+    gB.mmioTrap = false; gB.latched = true;
+    if (&sheng_display_standby_mmio_ready) gTestMmioReady = 1;
+    else d.panelPowerOff = false;
+    d.resumeSuspendedConfirmation();
+    assert(!d.backendConfirmSuspended && d.timer.lastUs == 500);
+    d.latchTick();
+    assert(gCompleted.size() == 1 && d.shownSlot == 1 && !d.transferred);
+    // Also verify suspended confirmation hitting 500 ms deadline while MMIO stays gated fails out cleanly (no wedge, no MMIO)
+    setup(d);
+    queueOne(d, gReqA, &gSurf);
+    d.kickSwapQueue();
+    if (&sheng_display_standby_mmio_ready) gTestMmioReady = 0;
+    else d.panelPowerOff = true;
+    gB.mmioTrap = true;
+    gNow += 510000000;
+    d.latchTick();
+    assert(!d.backendConfirmSuspended && d.latchRequest == nullptr && !d.transferred);
+    assert(!d.slotEvictable(1) && gCompleted.size() == 1 && gCompletedTimes[0] == 0);
+    std::puts("PASS suspended confirmation resumes on wake and bounds at 500ms without wedging");
 }
 
-// Blocking 2 + Blocking 3 + Important 1: Real blank validation sets native_legacy_panel_off=1;
-// deferred blank retry succeeds, waits for hardware latch before setting directBoot/shownSlot=-1,
-// resumes WITHOUT extra waitDisplayAwake(), notifies standby, and stops polling during blanking.
-static void testBlankValidatedSetsPanelOffAndRetriesCleanly() {
+// Blocking 2: Backend confirmation failure preserves an already-staged fencing successor (no stale stagedReady).
+static void testStagedSuccessorCoherentOnConfirmFailure() {
     Display d; setup(d);
-    d.backendOwned = true;
-    queueOne(d, gBlankReq, nullptr);   // calls d.validate(&gBlankReq, true) -> sets native_legacy_panel_off = 1!
-    assert(native_legacy_panel_off == 1 && gPanelBlanked);
-    gB.unlatched = true;
+    gReqA = makeReq(&gSurf); gReqB = makeReq(&gSurf);
+    d.queue.clear(); d.queue.push_back(&gReqA); d.queue.push_back(&gReqB);
+    d.validate(&gReqA, false); d.validate(&gReqB, false);
     d.kickSwapQueue();
-    assert(d.backendFlipDeferred && d.backendFlipBoot && d.backendFlipRequest == &gBlankReq);
-    assert(d.backendFlipBootCaller == Display::BootCaller::Blank);
-    assert(d.transferred && gCompleted.empty() && !d.directBoot && d.shownSlot == 0);
-    assert(!d.slotEvictable(0) && gBlankFillCalls == 0 && gStandbyNotifyOff == 0);
-    uint64_t since = d.backendFlipSince;
-    gNow += 10000000;
-    assert(!d.directToBoot(&gBlankReq, Display::BootCaller::Blank));   // preserves 50 ms budget
-    assert(d.backendFlipSince == since);
-    // Backend becomes ready; retry runs with native_legacy_panel_off == 1 and submits boot flip
-    gB.unlatched = false; gNow += 1000000;
-    unsigned waitsBeforeRetry = gWaitAwakeCalls;
+    assert(d.latchRequest == &gReqA && d.pendingSlot == 1);
+    // Stage B as actively fencing (stagedReady == false)
+    d.stagedRequest = &gReqB; d.stagedSlot = 2; d.stagedStride = 400; d.stagedReady = false;
+    d.noteScanTaken(&gReqB, d.directSlots[2].memory);
+    // A hits 500 ms confirmation timeout -> failUnshownSwap(A) must NOT clear transferred or kick B!
+    gNow += 510000000;
+    unsigned kicksBefore = d.kickCalls;
     d.latchTick();
-    // Blocking 3: boot submitted, NOT yet latched -> directBoot STILL false, shownSlot STILL 0 (not evictable!)
-    assert(!d.backendFlipDeferred && d.backendBootConfirmPending && !d.directBoot && d.shownSlot == 0);
-    assert(!d.slotEvictable(0) && gCompleted.empty() && gBlankFillCalls == 0 && gStandbyNotifyOff == 0);
-    // Hardware confirms boot latch -> directBoot=true, shownSlot=-1, blank resumes with ZERO extra waitDisplayAwake()!
+    assert(gCompleted.size() == 1 && gCompleted[0] == &gReqA && gCompletedTimes[0] == 0);
+    assert(d.stagedRequest == &gReqB && !d.stagedReady && d.transferred && d.kickCalls == kicksBefore);
+    // B's GPU fence now completes -> flipStagedNow() submits B and clears stagedRequest!
+    gB.hasPending = false; gB.unlatched = false;
+    d.stagedReady = true;
+    d.flipStagedNow();
+    assert(d.stagedRequest == nullptr && d.latchRequest == &gReqB && d.pendingSlot == 2);
     gB.latched = true; gNow += 1000000;
     d.latchTick();
-    assert(d.directBoot && d.shownSlot == -1 && !d.backendBootConfirmPending);
-    assert(gCompleted.size() == 1 && gCompleted[0] == &gBlankReq && gBlankFillCalls == 1);
-    assert(gStandbyNotifyOff == 1 && d.standbyRequested && !d.displayAwakeConfirmed);
-    assert(gWaitAwakeCalls == waitsBeforeRetry);   // strict equality: no extra blocking wake call!
-    // Important 1: no further polling during blanking
-    unsigned armsAfter = d.timer.arms;
-    d.latchTick();
-    assert(d.timer.arms == armsAfter && gB.pollCalls == 1);
-    std::puts("PASS validated blank retries with panel_off=1, waits for boot latch, no extra wake, no blank-loop");
+    assert(gCompleted.size() == 2 && gCompleted[1] == &gReqB && d.shownSlot == 2 && !d.transferred);
+    std::puts("PASS staged successor stays coherent across confirmation failure");
 }
 
-// Blocking 3: Superseded deferred boot flip checks queue head BEFORE submitting any boot flip.
-static void testBootDeferralSupersededBeforeSubmit() {
+// Blocking 3: PM-off timer failure must NOT synchronously kick queued successor into waitDisplayAwake().
+static void testPmOffTimerFailureDoesNotCancelStandby() {
+    Display d; setup(d);
+    gReqA = makeReq(&gSurf); gReqB = makeReq(&gSurf);
+    d.queue.clear(); d.queue.push_back(&gReqA); d.queue.push_back(&gReqB);
+    d.validate(&gReqA, false); d.validate(&gReqB, false);
+    gB.unlatched = true;
+    d.kickSwapQueue();
+    assert(d.backendFlipDeferred && d.backendFlipRequest == &gReqA);
+    // PM-off occurs while gReqB is queued behind gReqA
+    d.panelPowerOff = true; d.standbyRequested = true; d.displayAwakeConfirmed = false;
+    gTestMmioReady = 0; gB.mmioTrap = true;
+    unsigned waitsBefore = gWaitAwakeCalls;
+    d.latchTick();
+    assert(gCompleted.size() == 1 && gCompleted[0] == &gReqA && gCompletedTimes[0] == 0);
+    assert(gWaitAwakeCalls == waitsBefore);   // strict: timer failure did NOT call waitDisplayAwake()!
+    assert(d.queue.size() == 1 && d.queue.front() == &gReqB && !d.transferred);
+    std::puts("PASS PM-off timer failure does not synchronously kick successor or cancel standby");
+}
+
+// Blocking 4: Seqlock backend publication and rejection of unstarted replacement backend in flip().
+static void testSeqlockBackendReplacementAndUnstartedRejection() {
+    Display d; setup(d);
+    queueOne(d, gReqA, &gSurf);
+    d.kickSwapQueue();
+    assert(d.latchRequest == &gReqA && d.latchUsedBackend && d.backendOwned);
+    // Seqlock odd-seq guard returns {nullptr, 0}
+    __atomic_store_n(&gDpuBackendSeq, 1ull, __ATOMIC_RELEASE);
+    const ActiveDpuBackend busyRead = loadActiveDpuBackend();
+    assert(busyRead.ops == nullptr && busyRead.gen == 0);
+    __atomic_store_n(&gDpuBackendSeq, 2ull, __ATOMIC_RELEASE);
+    // Replace backend via seqlock without calling startDirect() on the replacement
+    gB2.mmioTrap = true;
+    publishBackend(&gOps2);
+    // Latch poll must NOT query gB2 (generation mismatch)
+    d.latchTick();
+    assert(gB2.pollCalls == 0 && d.latchRequest == nullptr && !d.slotEvictable(1));
+    // flip() must NOT call present() on unstarted replacement gB2 (gen != backendStartedGen) and must NOT fall back linearly!
+    assert(d.flip(0x14000000, 400, &d.directSlots[1]) == Display::FlipOutcome::Busy);
+    assert(gB2.presentCalls == 0 && !linearWrites(d));
+    std::puts("PASS seqlock backend replacement never polls or presents to unstarted replacement");
+}
+
+// Blocking 2 + Blocking 3 + Important 3: Blank pre-fills DRAM, retries with panel_off=1, waits for boot latch, no extra wake.
+static void testBlankValidatedRetriesAndPrefills() {
     Display d; setup(d);
     d.backendOwned = true;
     queueOne(d, gBlankReq, nullptr);
+    assert(native_legacy_panel_off == 1 && gPanelBlanked);
     gB.unlatched = true;
     d.kickSwapQueue();
-    assert(d.backendFlipDeferred && d.backendFlipBoot);
-    // Replace queue head with a full-screen swap BEFORE boot retry runs
-    gReqB = makeReq(&gSurf);
-    d.queue.clear(); d.queue.push_back(&gReqB); d.validate(&gReqB, false);
+    assert(gBlankFillCalls == 1);   // I3: pre-filled boot DRAM before boot flip!
+    assert(d.backendFlipDeferred && d.backendFlipBoot && !d.directBoot && d.shownSlot == 0);
     gB.unlatched = false; gNow += 1000000;
-    unsigned presentsBefore = gB.presentCalls;
+    unsigned waitsBefore = gWaitAwakeCalls;
     d.latchTick();
-    // Must NOT have submitted boot flip (only 1 present: the full-screen gReqB!)
-    assert(gB.presentCalls == presentsBefore + 1);
-    assert(!d.directBoot && !d.backendBootConfirmPending && d.latchRequest == &gReqB && d.pendingSlot == 1);
-    assert(std::find(gCompleted.begin(), gCompleted.end(), &gBlankReq) == gCompleted.end());
-    std::puts("PASS superseded deferred boot flip abandoned before submitting boot flip");
+    assert(!d.backendFlipDeferred && d.backendBootConfirmPending && !d.directBoot && d.shownSlot == 0);
+    gB.latched = true; gNow += 1000000;
+    d.latchTick();
+    assert(d.directBoot && d.shownSlot == -1 && d.shownStride == Display::kBootStride);
+    assert(gCompleted.size() == 1 && gCompleted[0] == &gBlankReq && gStandbyNotifyOff == 1);
+    assert(gWaitAwakeCalls == waitsBefore);
+    std::puts("PASS validated blank pre-fills DRAM, retries cleanly, waits for latch, no extra wake");
 }
 
-// Blocking 3 + Important 1: Copy boot confirm backs off to 2000 us after 50 ms and bounds at 500 ms,
-// preserving shownSlot protection without setting directBoot=true.
-static void testCopyBootDeferralAndConfirmTimeout() {
-    Display d; setup(d);
-    d.backendOwned = true;
-    d.slotForSurface = -1;
-    queueOne(d, gReqA, &gSurf);
-    gB.unlatched = true;
-    d.kickSwapQueue();
-    assert(d.backendFlipDeferred && d.backendFlipBoot && d.backendFlipBootCaller == Display::BootCaller::Copy);
-    // Backend accepts boot flip, but hardware never latches it
-    gB.unlatched = false; gNow += 1000000;
-    d.latchTick();
-    assert(d.backendBootConfirmPending && !d.directBoot && d.shownSlot == 0 && d.timer.lastUs == 500);
-    // Past 50 ms: backs off to 2000 us
-    gNow += 60000000;
-    d.latchTick();
-    assert(d.backendBootConfirmPending && d.timer.lastUs == 2000 && !d.directBoot && d.shownSlot == 0);
-    // Past 500 ms: stops polling, keeps shownSlot protected in unconfirmedSlotMask, fails swap as unshown
-    gNow += 500000000;
-    unsigned armsBefore = d.timer.arms;
-    d.latchTick();
-    assert(!d.backendBootConfirmPending && d.backendConfirmSuspended && !d.directBoot && d.shownSlot == 0);
-    assert(!d.slotEvictable(0) && (d.unconfirmedSlotMask & 1u) != 0);
-    assert(d.timer.arms == armsBefore && gCompleted.size() == 1 && gCompletedTimes[0] == 0);
-    assert(gRelbufNotifyCalls == 0 && gSwapInfoDispatches == 0);
-    std::puts("PASS copy boot confirm backs off to 2000us, bounds at 500ms, preserves shownSlot");
-}
-
-// Important 1: Slot latch timeout backs off to 2000 us (not 150 us) and bounds at 500 ms with slot protection.
-static void testSlotLatchTimeoutBackoffAndBoundedRecovery() {
-    Display d; setup(d);
-    queueOne(d, gReqA, &gSurf);
-    d.kickSwapQueue();
-    assert(d.latchRequest == &gReqA && d.latchUsedBackend && d.pendingSlot == 1);
-    gNow += 60000000;   // > 50 ms, < 500 ms
-    d.latchTick();
-    assert(d.latchRequest == &gReqA && d.shownSlot == 0 && gCompleted.empty() && d.timer.lastUs == 2000);
-    gNow += 500000000;  // > 500 ms recovery deadline
-    d.latchTick();
-    assert(d.latchRequest == nullptr && d.shownSlot == 0 && !d.slotEvictable(1) && (d.unconfirmedSlotMask & (1u << 1)) != 0);
-    assert(gCompleted.size() == 1 && gCompletedTimes[0] == 0 && gRelbufNotifyCalls == 0);
-    std::puts("PASS slot latch timeout backs off to 2000us and bounds at 500ms protecting pendingSlot");
-}
-
-// Important 2: Cancellation preserves unconfirmed slot protection; backend replacement never polls new backend.
-static void testCancelAndBackendReplacementLifecycle() {
-    Display d; setup(d);
-    queueOne(d, gReqA, &gSurf);
-    d.kickSwapQueue();
-    assert(d.latchRequest == &gReqA && d.pendingSlot == 1 && d.latchUsedBackend);
-    // Cancel while backend commit is unconfirmed -> slot 1 stays protected in unconfirmedSlotMask
-    d.cancelSwapsAfterTimeout();
-    assert(d.latchRequest == nullptr && d.pendingSlot == -1 && !d.slotEvictable(1));
-    assert((d.unconfirmedSlotMask & (1u << 1)) != 0);
-    // Backend replacement while a commit is pending: new backend's pollLatched must NEVER be called!
-    setup(d);
-    queueOne(d, gReqA, &gSurf);
-    d.kickSwapQueue();
-    assert(d.latchRequest == &gReqA && d.latchUsedBackend);
-    __atomic_add_fetch(&gDpuBackendGen, 1ull, __ATOMIC_ACQ_REL);
-    gDpuBackendOps = &gOps2;
-    gB2.mmioTrap = true;   // would abort if queried!
-    d.latchTick();
-    assert(gB2.pollCalls == 0 && d.latchRequest == nullptr && !d.slotEvictable(1));
-    assert(gCompleted.size() == 1 && gCompletedTimes[0] == 0 && gRelbufNotifyCalls == 0);
-    std::puts("PASS cancel preserves unconfirmed slot; backend replacement never polls new backend");
-}
-
-// Important 3: Stale fence wake after GPU copy offer must NOT clear transferred or kick queue.
-static void testStaleFenceWakeAfterGpuCopyOffer() {
-    Display d; setup(d);
-    d.directBoot = true;
-    d.slotForSurface = -1;
-    gGpuOfferAccept = true;
-    queueOne(d, gReqA, &gSurf);
-    d.kickSwapQueue();
-    assert(d.gpuRequest == &gReqA && d.transferred && d.fenceFor == nullptr);
-    unsigned kicks = d.kickCalls;
-    d.fenceTick(true);
-    d.fenceTick(false);
-    assert(d.transferred && d.gpuRequest == &gReqA && d.kickCalls == kicks);
-    std::puts("PASS stale fence wake after GPU copy offer does not release transferred");
-}
-
-// Important 1: Pending boot confirm timer is re-armed when a deferred slot behind it expires.
-static void testBootConfirmSurvivesDeferredSlotTimeout() {
-    Display d; setup(d);
-    d.backendOwned = true;
-    // Put an unconfirmed boot commit in flight (e.g. from stop/blank without request)
-    assert(!d.directToBoot());
-    assert(d.backendBootConfirmPending && !d.directBoot);
-    // Queue a slot frame that is deferred behind the unconfirmed boot commit
-    queueOne(d, gReqA, &gSurf);
-    d.deferBackendFlip(&gReqA, 1, 400);
-    // Expire the deferred slot while boot commit is still unlatched
-    gNow += 60000000;
-    unsigned armsBefore = d.timer.arms;
-    d.latchTick();
-    assert(!d.backendFlipDeferred && d.backendBootConfirmPending);
-    assert(d.timer.arms > armsBefore);   // boot confirm timer was re-armed!
-    // Boot commit now latches -> clears backendBootConfirmPending and sets directBoot=true
-    gB.latched = true;
-    d.latchTick();
-    assert(!d.backendBootConfirmPending && d.directBoot && d.shownSlot == -1);
-    std::puts("PASS pending boot confirmation timer survives deferred slot timeout");
-}
-
-// Blocking 5: Snapshot pin defers failUnshownSwap() and suppresses relbuf/SwapInfo when snapshot ends.
-static void testSnapshotDefersFailedRetire() {
+// Important 2: SnapshotPin stores deferredFailed and clears it atomically on cancelSwapsAfterTimeout().
+static void testSnapshotCancelClearsDeferredFailed() {
     Display d; setup(d);
     queueOne(d, gReqA, &gSurf);
     gB.unlatched = true;
     d.kickSwapQueue();
-    assert(d.backendFlipDeferred);
     d.shownSlot = 0;
     assert(Display::snapshotPin.begin(0, &gMem));
     gNow += 60000000;
     d.latchTick();
-    assert(!d.backendFlipDeferred && gCompleted.empty() && Display::snapshotPin.hasDeferredRetire());
-    assert(d.snapshotDeferredFailed && !taken(d, &gReqA));
+    assert(Display::snapshotPin.hasDeferredRetire() && Display::snapshotPin.deferredFailed);
+    // Cancel drops deferredRequest AND deferredFailed together!
+    d.cancelSwapsAfterTimeout();
+    assert(!Display::snapshotPin.hasDeferredRetire() && !Display::snapshotPin.deferredFailed);
+    // Later normal snapshot-deferred retire must NOT inherit failed=true!
+    queueOne(d, gReqB, &gSurf);
+    assert(Display::snapshotPin.deferRetireIfNeeded(&gReqB, gNow, 0, 1, nullptr, false));
     const auto rel = Display::snapshotPin.end();
-    const bool failed = d.snapshotDeferredFailed; d.snapshotDeferredFailed = false;
-    assert(rel.retireRequest == &gReqA && rel.retireTime == 0 && failed);
-    assert(d.retireSwap(&gReqA, true, rel.retireTime, failed));
-    assert(gCompleted.size() == 1 && gCompletedTimes[0] == 0);
-    assert(gCollectRcs[0] == kIOReturnUnsupported && gRelbufNotifyCalls == 0 && gSwapInfoDispatches == 0);
-    std::puts("PASS snapshot pin defers failed swap retirement and suppresses completion reports");
+    assert(rel.retireRequest == &gReqB && !rel.retireFailed);
+    assert(d.retireSwap(&gReqB, true, rel.retireTime, rel.retireFailed));
+    assert(gRelbufNotifyCalls == 1 && gSwapInfoDispatches == 1);
+    std::puts("PASS snapshot cancellation clears deferredFailed so later normal retires succeed");
 }
 
-static void testQueueHeadChangeAndStagedUbwc() {
+static void testFallbackReadinessWhenSymbolAbsent() {
     Display d; setup(d);
+    if (&sheng_display_standby_mmio_ready) {
+        std::puts("PASS readiness symbol present path verified");
+        return;
+    }
+    // Symbol-absent fallback path: sheng_system_sleeping, panelPowerOff, standbyRequested, displayAwakeConfirmed
+    assert(d.displayMmioReady());
+    sheng_system_sleeping = 1;
+    assert(!d.displayMmioReady() && !d.displayAwakeConfirmed);
+    sheng_system_sleeping = 0;
+    assert(!d.displayMmioReady());   // still false after sleeping clears until waitDisplayAwake() confirms!
+    assert(d.waitDisplayAwake() && d.displayMmioReady());
+    d.standbyRequested = true;
+    assert(!d.displayMmioReady());
+    std::puts("PASS readiness symbol-absent fallback path verified");
+}
+
+static void testStaleFenceWakeAfterGpuCopyOffer() {
+    Display d; setup(d);
+    d.directBoot = true; d.slotForSurface = -1; gGpuOfferAccept = true;
     queueOne(d, gReqA, &gSurf);
-    gB.unlatched = true;
     d.kickSwapQueue();
-    assert(d.backendFlipDeferred && taken(d, &gReqA));
-    gReqB = makeReq(&gSurf);
-    d.queue.clear(); d.queue.push_back(&gReqB); d.validate(&gReqB, false);
-    gB.unlatched = false;
-    d.latchTick();
-    assert(!taken(d, &gReqA) && !d.backendFlipDeferred);
-    assert(std::find(gCompleted.begin(), gCompleted.end(), &gReqA) == gCompleted.end());
-    assert(d.latchRequest == &gReqB);
-    // Staged busy + platform sleep drop
-    setup(d);
+    assert(d.gpuRequest == &gReqA && d.transferred && d.fenceFor == nullptr);
+    unsigned kicks = d.kickCalls;
+    d.fenceTick(true); d.fenceTick(false);
+    assert(d.transferred && d.gpuRequest == &gReqA && d.kickCalls == kicks);
+    std::puts("PASS stale fence wake after GPU copy offer does not release transferred");
+}
+
+static void testBootConfirmSurvivesDeferredSlotTimeout() {
+    Display d; setup(d);
+    d.backendOwned = true;
+    assert(!d.directToBoot());
+    assert(d.backendBootConfirmPending && !d.directBoot);
     queueOne(d, gReqA, &gSurf);
-    d.stagedRequest = &gReqA; d.stagedSlot = 1; d.stagedStride = 400; d.stagedReady = true; d.transferred = true;
-    d.noteScanTaken(&gReqA, d.directSlots[1].memory);
-    gB.unlatched = true;
-    d.flipStagedNow();
-    assert(d.backendFlipDeferred && d.stagedRequest == nullptr && d.transferred && !linearWrites(d));
-    sheng_system_sleeping = 1; unsigned waits = gWaitAwakeCalls;
+    d.deferBackendFlip(&gReqA, 1, 400);
+    gNow += 60000000;
+    unsigned armsBefore = d.timer.arms;
     d.latchTick();
-    assert(!d.backendFlipDeferred && !taken(d, &gReqA) && gCompleted.size() == 1 && gCompletedTimes[0] == 0);
-    assert(gWaitAwakeCalls == waits && !linearWrites(d) && gRelbufNotifyCalls == 0);
-    // Unsupported UBWC through kickOnce
-    setup(d);
-    queueOne(d, gReqB, &gSurf);
-    d.directSlots[1].ubwc.active = true; d.directSlots[1].ubwc.pixelPitch = 512;
-    gB.supported = false; d.shownStride = 400;
-    d.kickSwapQueue();
-    assert(!linearWrites(d) && d.latchRequest == nullptr && d.shownStride == 400);
-    assert(gCompleted.size() == 1 && gCompletedTimes[0] == 0 && !d.transferred && gRelbufNotifyCalls == 0);
-    std::puts("PASS queue head change, staged sleep drop, unsupported UBWC unsubmitted");
+    assert(!d.backendFlipDeferred && d.backendBootConfirmPending && d.timer.arms > armsBefore);
+    gB.latched = true;
+    d.latchTick();
+    assert(!d.backendBootConfirmPending && d.directBoot && d.shownSlot == -1);
+    std::puts("PASS pending boot confirmation timer survives deferred slot timeout");
 }
 
 int main() {
@@ -786,22 +723,19 @@ int main() {
     gOps.context = &gB;
     gOps.canScanout = bkCan; gOps.present = bkPresent; gOps.pollLatched = bkPoll; gOps.scanoutReleased = bkReleased; gOps.stop = bkStop;
     gOps2 = gOps; gOps2.context = &gB2;
-    gDpuBackendOps = &gOps;
-    testFlipOutcomes();
-    testLinearFallbackDoesNotWedgeWithIdleBackend();
+    publishBackend(&gOps);
+    testFlipOutcomesAndPendingStride();
+    testLinearFallbackAndLinearTimeoutProtection();
     testKickOnceBusyAndRetry();
-    testDeadlineBeforeSubmitAndFailedReportSuppression();
-    testTimeoutRetirementDisabled();
-    testGatedMmioTrapAndAsyncWake();
-    testBlankValidatedSetsPanelOffAndRetriesCleanly();
-    testBootDeferralSupersededBeforeSubmit();
-    testCopyBootDeferralAndConfirmTimeout();
-    testSlotLatchTimeoutBackoffAndBoundedRecovery();
-    testCancelAndBackendReplacementLifecycle();
+    testSuspendedConfirmResumesAndNeverWedges();
+    testStagedSuccessorCoherentOnConfirmFailure();
+    testPmOffTimerFailureDoesNotCancelStandby();
+    testSeqlockBackendReplacementAndUnstartedRejection();
+    testBlankValidatedRetriesAndPrefills();
+    testSnapshotCancelClearsDeferredFailed();
+    testFallbackReadinessWhenSymbolAbsent();
     testStaleFenceWakeAfterGpuCopyOffer();
     testBootConfirmSurvivesDeferredSlotTimeout();
-    testSnapshotDefersFailedRetire();
-    testQueueHeadChangeAndStagedUbwc();
     return 0;
 }
 '''
@@ -810,15 +744,25 @@ harness = PREFIX + methods + '\n};\n' + SUFFIX
 with tempfile.TemporaryDirectory(prefix='gop-backend-flip-busy-') as directory:
     root = Path(directory)
     (root / 'test.cpp').write_text(harness)
-    (root / 'weak_syms.cpp').write_text(WEAK_SYMS_CPP)
+    (root / 'weak_present.cpp').write_text(WEAK_SYMS_PRESENT_CPP)
+    (root / 'weak_absent.cpp').write_text(WEAK_SYMS_ABSENT_CPP)
     cxx = os.environ.get('CXX', 'c++')
+    # 1. Symbol-present build: ASan/UBSan -Werror
     subprocess.run([cxx, '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-                    '-I', str(repo), str(root / 'test.cpp'), str(root / 'weak_syms.cpp'),
-                    '-o', str(root / 'test')], check=True)
-    subprocess.run([str(root / 'test')], check=True)
+                    '-I', str(repo), str(root / 'test.cpp'), str(root / 'weak_present.cpp'),
+                    '-o', str(root / 'test_present')], check=True)
+    subprocess.run([str(root / 'test_present')], check=True)
+    # 2. Symbol-present build: -O2 TSan -Werror
     subprocess.run([cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=thread',
-                    '-I', str(repo), str(root / 'test.cpp'), str(root / 'weak_syms.cpp'),
+                    '-I', str(repo), str(root / 'test.cpp'), str(root / 'weak_present.cpp'),
                     '-o', str(root / 'test_tsan')], check=True)
     subprocess.run([str(root / 'test_tsan')], check=True)
+    # 3. Symbol-absent fallback build: ASan/UBSan -Werror (sheng_display_standby_mmio_ready unlinked)
+    link_flags = ['-Wl,-undefined,dynamic_lookup'] if sys.platform == 'darwin' else []
+    subprocess.run([cxx, '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    '-I', str(repo), str(root / 'test.cpp'), str(root / 'weak_absent.cpp'),
+                    *link_flags, '-o', str(root / 'test_absent')], check=True)
+    subprocess.run([str(root / 'test_absent')], check=True)

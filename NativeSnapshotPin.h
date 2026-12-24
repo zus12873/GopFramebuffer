@@ -13,6 +13,7 @@ struct SnapshotPin {
     const void *pinnedPage = nullptr;
     const void *deferredRequest = nullptr;
     uint64_t deferredTime = 0;
+    bool deferredFailed = false;
     bool kickDeferred = false;
 
     bool active() const { return slot >= 0; }
@@ -27,6 +28,7 @@ struct SnapshotPin {
         pinnedPage = page;
         deferredRequest = nullptr;
         deferredTime = 0;
+        deferredFailed = false;
         kickDeferred = false;
         return true;
     }
@@ -34,7 +36,8 @@ struct SnapshotPin {
     // Called on the display work loop right after latchTick() moves shownSlot = pendingSlot and before retireSwap().
     // Returns true if retiring `request` would hand `pinnedPage` back to Core Animation and must wait for end().
     bool deferRetireIfNeeded(const void *request, uint64_t confirmedTime,
-                             int prevShown, int newShown, const void *wouldReturnPage)
+                             int prevShown, int newShown, const void *wouldReturnPage,
+                             bool failed = false)
     {
         if (slot < 0 || !request)
             return false;
@@ -44,6 +47,7 @@ struct SnapshotPin {
             return false;
         deferredRequest = request;
         deferredTime = confirmedTime;
+        deferredFailed = failed;
         return true;
     }
 
@@ -62,12 +66,14 @@ struct SnapshotPin {
     {
         deferredRequest = nullptr;
         deferredTime = 0;
+        deferredFailed = false;
         kickDeferred = false;
     }
 
     struct ReleaseResult {
         const void *retireRequest = nullptr;
         uint64_t retireTime = 0;
+        bool retireFailed = false;
         bool rekick = false;
     };
 
@@ -76,11 +82,13 @@ struct SnapshotPin {
         ReleaseResult r{};
         r.retireRequest = deferredRequest;
         r.retireTime = deferredTime;
+        r.retireFailed = deferredFailed;
         r.rekick = kickDeferred;
         slot = -1;
         pinnedPage = nullptr;
         deferredRequest = nullptr;
         deferredTime = 0;
+        deferredFailed = false;
         kickDeferred = false;
         return r;
     }
