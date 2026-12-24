@@ -207,6 +207,8 @@ static bool PE_parse_boot_argn(const char *arg, void *out, int len) {
     std::memcpy(out, &v, 4);
     return true;
 }
+static constexpr uint64_t kBackendFlipRetryNs = 50000000ull;
+static inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static uint64_t mach_absolute_time() { return 123456; }
 static void flush_dcache64(addr64_t, unsigned, int phys) { assert(phys == 0); ++gC.flushCalls; }
 static bool native_legacy_prepare_scanout() { return true; }
@@ -242,7 +244,9 @@ struct Display {
     IOMemoryMap *bootMapping = nullptr;
     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
     bool primary = true, logicalPM = true, transferred = false, gpuRetired = false;
-    const OriginalLegacySwapRequest *gpuBypassRequest = nullptr;
+    const OriginalLegacySwapRequest *gpuBypassRequest = nullptr, *reslotBudgetRequest = nullptr;
+    bool gpuBypassNext = false;
+    uint64_t reslotBudgetSince = 0;
     bool timedKickDeferred = false;
     bool directOn = true, directBoot = false, gopDirectPipeline = true, phase1 = false;
     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
@@ -262,7 +266,7 @@ struct Display {
     int fakeFenceTimer = 1;
     int *fenceTimer = &fakeFenceTimer;
     struct UbwcInfo { bool active = false; };
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t physical; UbwcInfo ubwc; };
+    struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t physical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; bool mappedWithBackend = false; };
     DirectSlot directSlots[4] = {};
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
@@ -311,7 +315,7 @@ struct Display {
     unsigned resumeCalls = 0;
     void resumeSuspendedConfirmation() { ++resumeCalls; }
     bool panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = true, bootCallerResuming = false;
-    void publishProtectedScanoutState() const {}
+    void publishProtectedScanoutState(bool = false) const {}
     bool prepareHeadForResume(bool *fastBlank = nullptr, bool = true) { if (fastBlank) *fastBlank = false; return !panelPowerOff; }
     void reconcileBlankStandbyAfter(const OriginalLegacySwapRequest *) { if (gPanelBlanked) { standbyRequested = true; displayAwakeConfirmed = false; } }
     FlipOutcome flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; return FlipOutcome::Submitted; }

@@ -91,6 +91,8 @@ struct Timer {
 
 struct ActiveDpuBackend { const NativeDpuBackendOps *ops; uint64_t gen; bool contended; };
 static bool gBackendContended = false;
+static bool gPanelBlanked = false;
+static void sheng_display_standby_notify(bool) {}
 static uint64_t gBackendGen = 1;
 static inline ActiveDpuBackend loadActiveDpuBackend() {
     if (gBackendContended) return {nullptr, 0, true};
@@ -98,12 +100,14 @@ static inline ActiveDpuBackend loadActiveDpuBackend() {
 }
 struct Display {
     struct UbwcInfo { bool active = false; };
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t used, physical, midPhysical, lastPhysical; UbwcInfo ubwc; };
+    struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t used = 0, physical = 0, midPhysical = 0, lastPhysical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; bool mappedWithBackend = false; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
-    const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *gpuBypassRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
+    const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *gpuBypassRequest = nullptr, *reslotBudgetRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
+    bool gpuBypassNext = false, panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = false;
+    uint64_t reslotBudgetSince = 0;
     const IOMemoryDescriptor *fenceMemory = nullptr;
-    uint64_t fencePhysical = 0, fenceMidPhysical = 0, fenceLastPhysical = 0, fenceBackendGen = 0;
+    uint64_t fencePhysical = 0, fenceMidPhysical = 0, fenceLastPhysical = 0, fenceMapGen = 0, fenceBackendGen = 0;
     bool fenceUbwcActive = false, fenceUsedBackend = false;
     uint64_t validatedAt[8] = {}, validatedAtMach[8] = {}, traceRequestIds[8] = {};
     uint32_t fenceTarget = 0, fenceTarget1 = 0, lastFenceWaitUs = 0;
@@ -128,7 +132,7 @@ struct Display {
     void disarmFenceWatch() { fenceWatchArmed = false; }
     void clearStaged() {}
     void cancelBackendCommit() {}
-    void publishProtectedScanoutState() const {}
+    void publishProtectedScanoutState(bool = false) const {}
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
     void stat(unsigned) {}
     void note(unsigned event, int, const OriginalLegacySwapRequest *) { if (event == 2) ++waits; if (event == 3) ++passed; }
@@ -210,6 +214,25 @@ int main() {
         __atomic_store_n(&gDpuBackendOps, nullptr, __ATOMIC_RELEASE);
         d.backendActive = false;
     }
+
+    // R8-I4: Companion descriptor replacement with identical primary memory & physicals
+    // must invalidate the cached fence wait target.
+    {
+        Display d;
+        IOMemoryDescriptor primary, compA, compB;
+        OriginalLegacySwapRequest req = {};
+        Display::DirectSlot slot = {nullptr, &primary, 0x3000u, 3, 0x9000ull, 0x9000ull, 0x9000ull, {false}, &compA, 9, 1, false};
+        querySurf = nullptr; queryBoth = nullptr; queryDetail = detail; queryLegacy = legacy; queryLockfree = nullptr; queryKnown = true; querySubmitted = 10; queryRetired = 9; d.fenceTimer = &d.timer;
+        clockNow = 1000;
+        assert(!d.gpuWrote(&req, &slot));
+        assert(d.fenceMemory == &compA && d.fenceMapGen == 1 && d.fenceSince == 1000);
+        clockNow = 1500;
+        slot.compMemory = &compB;
+        slot.mapGen = 2;
+        assert(!d.gpuWrote(&req, &slot));
+        assert(d.fenceMemory == &compB && d.fenceMapGen == 2 && d.fenceSince == 1500);
+    }
+
     std::puts("PASS: actual display methods (single-ring, dual-ring both_rings_fences, B2/M3 backing-keyed UBWC fence, cancellation, CPU-only fallback)");
 }
 '''
