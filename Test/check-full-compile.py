@@ -32,7 +32,12 @@ public:
     virtual bool validateSwap(const OriginalLegacySwapRequest *) = 0;
     virtual void kickSwapQueue() = 0;
     virtual bool getRefreshAttributes(uint64_t *, bool) = 0;
+#if defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE) && NATIVE_LEGACY_CLEAR_SWAP_QUEUE
+    virtual bool are_timings_enabled() const = 0;
+    virtual void clear_up_swap_queue_gated() {}
+#else
     virtual bool cancelSwapsAfterTimeout() = 0;
+#endif
     virtual IOReturn collectCompletionReports(uint32_t, void *, uint32_t *, uint32_t) = 0;
     virtual IOReturn doSwapInfoNotify(void *, const void *) { return kIOReturnUnsupported; }
     virtual IOReturn setNotifyTagMaskGated(uint32_t, void *, uint32_t) { return kIOReturnUnsupported; }
@@ -70,7 +75,9 @@ with tempfile.TemporaryDirectory(prefix='gop-full-compile-') as td:
             'clang++', '-target', 'arm64-apple-macos15', '-std=c++17', '-mkernel',
             '-nostdinc', '-nostdinc++',
             '-DKERNEL', '-DKERNEL_PRIVATE', '-DDRIVER_PRIVATE', '-DAPPLE', '-DNeXT',
-            f'-DNATIVE_LEGACY_MACOS={macos}', '-DNATIVE_LEGACY_CANCEL_SWAPS=1',
+            f'-DNATIVE_LEGACY_MACOS={macos}',
+            '-DNATIVE_LEGACY_CLEAR_SWAP_QUEUE=1' if macos else '-DNATIVE_LEGACY_CANCEL_SWAPS=1',
+            f'-DNATIVE_LEGACY_HAS_PLANAR_IOSURFACE={macos}',
             '-I', str(root), '-I', str(repo),
             '-I', str(k_hdr), '-I', str(k_priv),
             '-Wall', '-Wextra', '-Werror', '-fsyntax-only', str(source),

@@ -424,10 +424,15 @@ static inline bool nativeBgra(uint32_t format,uint32_t planes) {
 static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}
 static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes);}
 static inline bool nativeYuvPlaneBindingsPresent() {
+#if defined(NATIVE_LEGACY_HAS_PLANAR_IOSURFACE) && NATIVE_LEGACY_HAS_PLANAR_IOSURFACE
     return &native_legacy_surface_plane_offset && &native_legacy_surface_plane_stride &&
            &native_legacy_surface_plane_width && &native_legacy_surface_plane_height &&
            &native_legacy_surface_plane_element && &native_legacy_surface_plane_size &&
            &native_legacy_surface_copy_value;
+#else
+    // Some ABI fixtures link strong zero-return stubs for these symbols.
+    return false;
+#endif
 }
 static inline bool nativeDirectRgbFormat(uint32_t format,uint32_t planes,bool allow10Bit,bool allowFp16) {
     return nativeBgra(format,planes) ||
@@ -608,13 +613,33 @@ struct BootWrite {
     void handOffToGpu(){owner=0;}
     ~BootWrite(){release();}
 };
-static volatile uint64_t gPendingSubmitAnchor=0;
-static volatile uint64_t gPendingSubmitPhysical=0;
-static volatile uint64_t gPendingSubmitDisplayId=0;
-static volatile uint32_t gPendingSubmitActive=0;
+static uint64_t gPendingSubmitAnchor[kProtectedScanoutSlots]={};
+static uint64_t gPendingSubmitPhysical[kProtectedScanoutSlots]={};
+static uint64_t gPendingSubmitDisplayId=0;
+static uint32_t gPendingSubmitSlotMask=0;
+// Mapping lifetime and GPU write exclusion are independent. Only the
+// generation that submitted a slot may authorize in-place writes.
+static uint64_t gProtectedSlotBackendGen[kProtectedScanoutSlots]={};
+// At most one prepared backing can be retiring per shared mapping slot.
+// The slot stays excluded from mapping until a newer hardware latch.
+struct RetiringBacking {
+    OSObject *surface;
+    IOMemoryDescriptor *memory,*compMemory;
+    bool multiLayer;
+    void release() {
+        const bool hadComp=compMemory!=nullptr;
+        if(compMemory){compMemory->complete();OSSafeReleaseNULL(compMemory);}
+        if(memory) {
+            if(!multiLayer || !hadComp)memory->complete();
+            OSSafeReleaseNULL(memory);
+        }
+        OSSafeReleaseNULL(surface);
+    }
+};
+static RetiringBacking gRetiringBacking[kProtectedScanoutSlots]={};
 // The SMMU window is shared by all displays. These fields are protected by
 // lockRetiringKeys(), independently of the bounded physical-key table.
-static uint32_t gRetiringSlotMask=0,gPendingSubmitSlotMask=0,gMappingSlotMask=0;
+static uint32_t gRetiringSlotMask=0,gMappingSlotMask=0;
 static uint64_t gMappedSlotOwner[kProtectedScanoutSlots]={};
 // A queued request pins its mapping until that display submits or drops it.
 // Hardware confirmation, even by another display, only retires live slots.
@@ -703,7 +728,7 @@ static inline void captureRetiringScanoutKeysLocked(uint64_t oldGen=0) {
     unlockRetiringKeys(seq);
 }
 static uint32_t reservedMappingSlotsLocked(uint64_t owner) {
-    uint32_t mask=gRetiringSlotMask|gMappingSlotMask|gPendingSubmitSlotMask;
+    uint32_t mask=gRetiringSlotMask|gMappingSlotMask|__atomic_load_n(&gPendingSubmitSlotMask,__ATOMIC_RELAXED);
     for(unsigned k=0;k<kProtectedScanoutSlots;++k)
         if(gQueuedSlotOwner[k] && gQueuedSlotOwner[k]!=owner)mask|=1u<<k;
     // A successor may map before the old display has promoted its live keys.
@@ -736,26 +761,42 @@ static uint32_t mapScanoutSlot(uint64_t owner,unsigned slot,const uint64_t *page
     unlockRetiringKeys(done);
     return iova;
 }
-static bool reserveScanout(uint64_t owner,unsigned slot,uint64_t anchor,uint64_t physical) {
+// Validate all PTE owners before publishing any key. A retry may replace
+// its own reservation atomically, but cannot claim another display's PTEs.
+static bool reserveScanoutMask(uint64_t owner,uint32_t mask,const uint64_t *anchors,const uint64_t *physicals) {
     const uint64_t seq=lockRetiringKeys();
-    const bool available=(!__atomic_load_n(&gPendingSubmitActive,__ATOMIC_RELAXED) ||
-        __atomic_load_n(&gPendingSubmitDisplayId,__ATOMIC_RELAXED)==owner) &&
-        !(gMappingSlotMask&(1u<<slot)) && (!gMappedSlotOwner[slot] || gMappedSlotOwner[slot]==owner);
+    const uint32_t pending=__atomic_load_n(&gPendingSubmitSlotMask,__ATOMIC_RELAXED);
+    const uint32_t foreignLive=__atomic_load_n(&gProtectedOwnerDisplayId,__ATOMIC_RELAXED)==owner?0:
+        __atomic_load_n(&gProtectedSlotLiveMask,__ATOMIC_RELAXED);
+    bool available=mask && !(mask&~native_dpu::kMaxAllowedSlotMask) &&
+        (!pending || gPendingSubmitDisplayId==owner) && !(mask&(gMappingSlotMask|gRetiringSlotMask|foreignLive));
+    for(unsigned k=0;k<kProtectedScanoutSlots && available;++k) {
+        if(!(mask&(1u<<k)))continue;
+        if((gMappedSlotOwner[k] && gMappedSlotOwner[k]!=owner) ||
+           (gQueuedSlotOwner[k] && gQueuedSlotOwner[k]!=owner))available=false;
+    }
     if(available) {
-        gPendingSubmitSlotMask=1u<<slot;
-        __atomic_store_n(&gPendingSubmitAnchor,anchor,__ATOMIC_RELEASE);
-        __atomic_store_n(&gPendingSubmitPhysical,physical,__ATOMIC_RELEASE);
-        __atomic_store_n(&gPendingSubmitDisplayId,owner,__ATOMIC_RELEASE);
-        __atomic_store_n(&gPendingSubmitActive,1u,__ATOMIC_RELEASE);
+        for(unsigned k=0;k<kProtectedScanoutSlots;++k) {
+            if(!(mask&(1u<<k)))continue;
+            __atomic_store_n(&gPendingSubmitAnchor[k],anchors[k],__ATOMIC_RELEASE);
+            __atomic_store_n(&gPendingSubmitPhysical[k],physicals[k],__ATOMIC_RELEASE);
+        }
+        gPendingSubmitDisplayId=owner;
+        __atomic_store_n(&gPendingSubmitSlotMask,mask,__ATOMIC_RELEASE);
     }
     unlockRetiringKeys(seq);
     return available;
 }
-static void clearScanoutReservation(uint64_t owner) {
-    if(__atomic_load_n(&gPendingSubmitDisplayId,__ATOMIC_RELAXED)==owner) {
-        gPendingSubmitSlotMask=0;
-        __atomic_store_n(&gPendingSubmitActive,0u,__ATOMIC_RELEASE);
-    }
+static bool reserveScanout(uint64_t owner,unsigned slot,uint64_t anchor,uint64_t physical) {
+    if(slot>=kProtectedScanoutSlots)return false;
+    uint64_t anchors[kProtectedScanoutSlots]={},physicals[kProtectedScanoutSlots]={};
+    anchors[slot]=anchor;physicals[slot]=physical;
+    return reserveScanoutMask(owner,1u<<slot,anchors,physicals);
+}
+static bool clearScanoutReservation(uint64_t owner) {
+    if(gPendingSubmitDisplayId!=owner)return false;
+    gPendingSubmitDisplayId=0;
+    return __atomic_exchange_n(&gPendingSubmitSlotMask,0u,__ATOMIC_RELEASE)!=0;
 }
 // Registry mutations serialize through retirement. Only publication makes the
 // sequence odd. Readers can pin the replacement while its predecessor drains.
@@ -1050,7 +1091,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             gpuTraceEvent(GpuTraceDisplay,0,traceId(request),event,uint64_t(uintptr_t(request)),uint64_t(uintptr_t(surface)),physical,
                           slot,shownSlot,pendingSlot,validatedCount());
             if(surface && (event==1 || event==4))gpuTraceEvent(GpuTraceDisplaySurface,0,traceId(request),physical,native_legacy_surface_width(surface),
-                native_legacy_surface_height(surface),native_legacy_surface_stride(surface),native_legacy_surface_format(surface),
+                native_legacy_surface_height(surface),nativeSurfaceStride(surface),native_legacy_surface_format(surface),
                 native_legacy_surface_allocation(surface),memory?memory->getLength():0);
         }
         uint32_t submitted=0,retired=0;uint32_t outstanding=0;
@@ -1167,6 +1208,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_dpu::VideoInfo video;
         native_dpu::UbwcInfo ubwc;
     };
+    struct LayerMapping {
+        const IOMemoryDescriptor *memory,*compMemory;
+        uint64_t physical,mapGen,mappedBackendGen,mappedActivationSeq;
+        bool matches(const DirectSlot &s) const {
+            return memory==s.memory && compMemory==s.compMemory && physical==s.physical &&
+                   mapGen==s.mapGen && mappedBackendGen==s.mappedBackendGen &&
+                   mappedActivationSeq==s.mappedActivationSeq;
+        }
+    };
     struct MultiLayerState {
         static constexpr unsigned kPlanSlots=32;
         static constexpr unsigned kMaxSlots=native_dpu::kMaxDirectSlots;
@@ -1182,6 +1232,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         int stagedSlots[native_dpu::kMaxLayers];
         uint32_t allocatingSlotMask;
         uint32_t reservedSlotMask;
+        LayerMapping fenceMappings[native_dpu::kMaxLayers];
         LayerCurState curLayerState[native_dpu::kMaxLayers];
         LayerCurState nextLayerState[native_dpu::kMaxLayers];
         LayerCurState valLayerState[native_dpu::kMaxLayers];
@@ -1370,6 +1421,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const bool had=(ml->reservedSlotMask!=0u);
         ml->reservedSlotMask=0u;
         if(had) {
+            // Atomically replace pending keys with live protection on success,
+            // or drop them when a wait is preempted or canceled.
+            publishProtectedScanoutState();
             const ActiveDpuBackend b=loadActiveDpuBackend();
             if(backendActive && b.gen==backendStartedGen && nativeDpuBackendHasV2(b.ops) && b.ops->reserveScanout) {
                 b.ops->reserveScanout(b.ops->context,nullptr,0u);
@@ -1651,24 +1705,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         gopSurfaceFence=(sfMode!=0);
         return true;
     }
-    uint32_t desiredDirectLayers(const NativeDpuBackendOps **outOps=nullptr) const {
-        if(outOps)*outOps=nullptr;
+    uint32_t desiredDirectLayers() const {
         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
         if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return 1u;
-        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+        const ActiveDpuBackend backend=loadActiveDpuBackend();
+        const auto *ops=backend.ops;
         if(!ops || !(ops->capabilities & native_dpu::kCapMultiLayer))return 1u;
         unsigned dpuLayers=0;
         const bool hasDpuLayersArg=PE_parse_boot_argn("dpu-layers",&dpuLayers,sizeof(dpuLayers));
         if(!hasDpuLayersArg)dpuLayers=nativeDpuBackendDefaultLayers(ops);
         if(dpuLayers>native_dpu::kMaxLayers)dpuLayers=native_dpu::kMaxLayers;
         if(dpuLayers<1u)dpuLayers=1u;
-        if(outOps)*outOps=ops;
         return dpuLayers;
     }
     void publishInitialLayerProperties() {
-        const NativeDpuBackendOps *ops=nullptr;
-        const uint32_t layers=desiredDirectLayers(&ops);
-        if(layers>1u && ops) {
+        const uint32_t layers=desiredDirectLayers();
+        if(layers>1u) {
             OSDictionary *dict=OSDictionary::withCapacity(1);
             OSNumber *count=OSNumber::withNumber(uint64_t(layers),32);
             if(dict && count && dict->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",dict);
@@ -2279,6 +2331,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         backendBootConfirmPending=false;bootConfirmUsedBackend=false;backendBootConfirmSince=0;backendBootConfirmGen=0;
         backendBootConfirmRequest=nullptr;backendBootConfirmCaller=BootCaller::None;
     }
+    uint32_t scanoutSlotMask() const {
+        uint32_t mask=0;
+        auto include=[&](int slot) {
+            if(slot>=0 && unsigned(slot)<mlSlotCount())mask|=1u<<unsigned(slot);
+        };
+        include(shownSlot);include(pendingSlot);
+        if(ml) {
+            for(auto slot:ml->shownSlots)include(slot);
+            for(auto slot:ml->pendingSlots)include(slot);
+        }
+        return mask;
+    }
     void cancelBackendCommit() {
         clearBackendFlip();
         if(latchRequest) {
@@ -2331,6 +2395,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
     }
     bool publishProtectedScanoutState(ConfirmedScanout confirmed=ConfirmedScanout::None,bool retiring=false) {
+        RetiringBacking replaced[kProtectedScanoutSlots];
         const bool confirmedReplacement=confirmed!=ConfirmedScanout::None;
         const uint64_t seq=lockRetiringKeys();
         if(confirmedReplacement) {
@@ -2374,29 +2439,29 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
         discardReplacedSlotsLocked();
-        const DirectSlot *pool=mlSlotPoolConst();
+        DirectSlot *pool=mlSlotPool();
         const unsigned slotCount=mlSlotCount();
-        uint32_t liveMask=unconfirmedSlotMask;
+        uint32_t liveMask=unconfirmedSlotMask,armedMask=0;
         if(ml) {
             for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
                 const int ss=ml->shownSlots[l];
                 if(ss>=0 && ss<int(MultiLayerState::kMaxSlots))liveMask|=(1u<<unsigned(ss));
                 const int ps=ml->pendingSlots[l];
                 if(ps>=0 && ps<int(MultiLayerState::kMaxSlots) && slotSubmission>=gConfirmedSubmission)
-                    liveMask|=(1u<<unsigned(ps));
+                    armedMask|=(1u<<unsigned(ps));
             }
         } else {
             if(shownSlot>=0 && shownSlot<int(kDirectSlots))liveMask|=(1u<<unsigned(shownSlot));
             if(pendingSlot>=0 && pendingSlot<int(kDirectSlots) && slotSubmission>=gConfirmedSubmission)
-                liveMask|=(1u<<unsigned(pendingSlot));
+                armedMask|=(1u<<unsigned(pendingSlot));
         }
+        liveMask|=armedMask;
         uint32_t queued=0;
         if(ml) {
             for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
                 const int ts=ml->stagedSlots[l];
                 if(ts>=0 && ts<int(MultiLayerState::kMaxSlots))queued|=(1u<<unsigned(ts));
             }
-            queued|=(ml->allocatingSlotMask | ml->reservedSlotMask) & native_dpu::kMaxAllowedSlotMask;
         } else {
             if(stagedSlot>=0 && stagedSlot<int(kDirectSlots))queued|=(1u<<unsigned(stagedSlot));
             if(backendFlipDeferred && !backendFlipBoot && backendFlipSlot!=pendingSlot &&
@@ -2423,7 +2488,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         uint32_t mask=keepLive?__atomic_load_n(&gProtectedSlotLiveMask,__ATOMIC_RELAXED):liveMask;
         bool queuedValid=true;
-        for(unsigned k=0;k<slotCount;++k) {
+        for(unsigned k=0;k<kProtectedScanoutSlots;++k) {
             const uint32_t bit=1u<<k;
             if(gQueuedSlotOwner[k]==displayId)gQueuedSlotOwner[k]=0;
             if(queued&bit) {
@@ -2434,7 +2499,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 else gQueuedSlotOwner[k]=displayId;
             }
             if(gQueuedSlotOwner[k])mask|=bit;
-            if(!(liveMask&bit) && gQueuedSlotOwner[k]!=displayId)continue;
+            if(!(mask&bit) || (queued&bit))
+                __atomic_store_n(&gProtectedSlotBackendGen[k],0ull,__ATOMIC_RELEASE);
+            else if(armedMask&bit)
+                __atomic_store_n(&gProtectedSlotBackendGen[k],latchUsedBackend?latchBackendGen:0ull,__ATOMIC_RELEASE);
+            if(k>=slotCount || (!(liveMask&bit) && gQueuedSlotOwner[k]!=displayId))continue;
             __atomic_store_n(&gProtectedSlotAnchor[k],pool[k].anchorPhysical,__ATOMIC_RELEASE);
             __atomic_store_n(&gProtectedSlotPhysical[k],pool[k].physical,__ATOMIC_RELEASE);
         }
@@ -2443,11 +2512,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             __atomic_store_n(&gProtectedSlotLiveMask,liveMask,__ATOMIC_RELEASE);
         }
         __atomic_store_n(&gProtectedSlotMask,mask,__ATOMIC_RELEASE);
-        clearScanoutReservation(displayId);
+        if((!ml || !ml->reservedSlotMask) && clearScanoutReservation(displayId))released=true;
         const uint32_t count=__atomic_load_n(&gRetiringKeyCount,__ATOMIC_RELAXED);
         unsigned out=0;
         if(confirmedReplacement) {
             gRetiringSlotMask=0;
+            for(unsigned k=0;k<kProtectedScanoutSlots;++k) {
+                replaced[k]=gRetiringBacking[k];
+                gRetiringBacking[k]={};
+            }
             if(__atomic_exchange_n(&gRetiringOverflow,false,__ATOMIC_ACQ_REL))released=true;
         } else {
             for(unsigned i=0;i<count;++i) {
@@ -2462,8 +2535,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         __atomic_store_n(&gRetiringKeyCount,out,__ATOMIC_RELEASE);
         // Promote the retiring display's hardware keys before another
         // publication can change the owner or confirm a newer submission.
-        if(retiring && liveMask)captureProtectedSlots(0);
+        if(retiring && liveMask) {
+            captureProtectedSlots(0);
+            for(unsigned k=0;k<slotCount;++k) {
+                auto &s=pool[k];
+                if(!(liveMask&(1u<<k)) || !s.surface)continue;
+                gRetiringBacking[k]={s.surface,s.memory,s.compMemory,ml!=nullptr};
+                // Keep only key metadata for a possible restart of this display.
+                s.surface=nullptr;s.memory=nullptr;s.compMemory=nullptr;
+            }
+        }
         unlockRetiringKeys(seq);
+        // Descriptor completion can sleep or reenter a provider.
+        if(confirmedReplacement)for(auto &backing:replaced)backing.release();
         if((released || out<count || (prevMask & ~mask)) && &native_adreno_scanout_released)
             native_adreno_scanout_released();
         return confirmedReplacement || queuedValid;
@@ -2476,7 +2560,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t confirmed=directOn?bootSubmission:gConfirmedSubmission;
         const bool current=!__atomic_load_n(&gRoutingDetached,__ATOMIC_ACQUIRE) &&
             confirmed==__atomic_load_n(&gScanoutSubmission,__ATOMIC_ACQUIRE) &&
-            !gRetiringSlotMask && !gPendingSubmitSlotMask && !__atomic_load_n(&gProtectedSlotLiveMask,__ATOMIC_RELAXED);
+            !gRetiringSlotMask && !__atomic_load_n(&gPendingSubmitSlotMask,__ATOMIC_RELAXED) && !__atomic_load_n(&gProtectedSlotLiveMask,__ATOMIC_RELAXED);
         unlockRetiringKeys(seq);
         if(directOn && !current)directBoot=false;
         return current;
@@ -2566,6 +2650,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!request || !reslotBudgetExpired(request) || backendBootConfirmPending || latchRequest ||
            backendFlipDeferred || gpuRequest || snapshotPin.hasDeferredRetire())return false;
         if(request!=pendingSwapRequest()) {
+            if(ml && fenceFor==request)mlReleaseReservations();
+            releaseFenceForRequest(request);
             removeValidated(request);
             return false;
         }
@@ -2703,6 +2789,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // retirement protection is honoured (including allowKick), and the queue is released even when retirement is disabled.
     void failUnshownSwap(const OriginalLegacySwapRequest *request,bool allowKick=true) {
         if(!request){advanceQueueAfterCompletion(nullptr,false,allowKick);return;}
+        if(ml)mlReleaseReservations();
         const bool wasBlank=requestIsBlank(request);
         if(gpuBypassRequest==request)gpuBypassRequest=nullptr;
         if(reslotBudgetRequest==request){reslotBudgetRequest=nullptr;reslotBudgetSince=0;}
@@ -2914,16 +3001,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 return true;
             }
             refreshFrameBackend();
-            uint32_t bootIova=kBootIova,bootStride=kBootStride;
-            if(bootMapping) {
-                const uint64_t bootPa=bootMapping->getPhysicalAddress();
-                if(bootPa && bootPa<=0xffffffffull)bootIova=uint32_t(bootPa);
-                PE_Video video={};
-                if(!PE_current_console(&video) && video.v_rowBytes && video.v_rowBytes<=0xffffull) {
-                    bootStride=uint32_t(video.v_rowBytes);
-                }
-            }
-            const FlipOutcome o=flip(bootIova,bootStride,nullptr,request,caller);
+            const FlipOutcome o=submitBootFlip(request,caller);
             write.release();
             if(o==FlipOutcome::Busy && !backendFlipExpired(mach_absolute_time())) {armBackendFlipRetry();return true;}
             if(o==FlipOutcome::Submitted) {
@@ -3010,8 +3088,35 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                w<=u.pixelPitch/4u && h<=(u.totalBytes-u.pixelOffset)/u.pixelPitch &&
                (w+15u)/16u<=u.flagPitch && (h+3u)/4u<=u.pixelOffset/u.flagPitch;
     }
+    bool backingCurrent(const DirectSlot &s,bool video) const {
+        if(video)return !s.ubwc.active;
+        if(!s.ubwc.active)return linearEligible(s.anchorPhysical);
+        if(!backendActive || s.mappedBackendGen!=backendStartedGen ||
+           s.mappedActivationSeq!=backendActivationSeq || !&native_dpu_ubwc_ready ||
+           !native_dpu_ubwc_ready() || !&native_dpu_ubwc_companion_matches ||
+           !native_dpu_ubwc_companion_matches(s.anchorPhysical,s.compMemory,true))return false;
+        if(!&native_dpu_query_ubwc_surface)return true;
+        uint32_t total=0,off=0,pitch=0,flag=0;
+        if(!native_dpu_query_ubwc_surface(s.anchorPhysical,&total,&off,&pitch,&flag))return false;
+        return !(total || off || pitch || flag) || (total==s.ubwc.totalBytes && off==s.ubwc.pixelOffset &&
+            pitch==s.ubwc.pixelPitch && flag==s.ubwc.flagPitch);
+    }
+    // Recheck the IOSurface descriptor and companion after sleeping and
+    // again after canScanout(), immediately before handing off to hardware.
+    bool layerMappingsCurrent(const int *slots,const native_dpu::LayerDesc *layers) const {
+        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+            if(slots[l]<0)continue;
+            const auto &s=ml->slots[slots[l]];
+            if(!ml->fenceMappings[l].matches(s) || s.mappedBackendGen!=backendStartedGen ||
+               s.mappedActivationSeq!=backendActivationSeq || native_legacy_surface_descriptor(s.surface)!=s.memory)
+                return false;
+            if(!backingCurrent(s,layers[l].video.enabled()))return false;
+        }
+        return true;
+    }
     // Multi-layer DPU backend flip: never falls back to linear 2-pipe kVig[2] when count > 1 or non-linear/scaled/sub-rect.
-    bool flipLayers(const ActiveDpuBackend &b,const native_dpu::LayerDesc *layers,uint32_t count,uint32_t background) {
+    bool flipLayers(const ActiveDpuBackend &b,const native_dpu::LayerDesc *layers,uint32_t count,uint32_t background,
+                    const OriginalLegacySwapRequest *request=nullptr,const int *slots=nullptr) {
         if(!backendActive || !layers || count>native_dpu::kMaxLayers)return false;
         if(b.gen!=backendStartedGen || !b.ops ||
            (!b.ops->present && !(nativeDpuBackendHasV2(b.ops) && b.ops->presentWithBackground)))return false;
@@ -3024,7 +3129,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             hasBackendLayout=false;
             return false;
         }
-        if(!displayMmioReady() || __atomic_load_n(&gDpuBackendGen,__ATOMIC_ACQUIRE)!=b.gen) {
+        if((slots && !layerMappingsCurrent(slots,layers)) || reslotBudgetExpired(request) ||
+           !displayMmioReady() || __atomic_load_n(&gDpuBackendGen,__ATOMIC_ACQUIRE)!=b.gen) {
             hasBackendLayout=false;
             return false;
         }
@@ -3063,6 +3169,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t seq=lockRetiringKeys();
         discardReplacedSlotsLocked();
         const uint32_t reserved=reservedMappingSlotsLocked(displayId);
+        // A waiting frame may reuse its own exact mappings, never remap them.
+        const uint32_t reusable=(ml && gPendingSubmitDisplayId==displayId)?
+            ml->reservedSlotMask & ~gRetiringSlotMask & __atomic_load_n(&gPendingSubmitSlotMask,__ATOMIC_RELAXED):0;
         uint32_t owned=0;
         for(unsigned k=0;k<maxSlots;++k)
             if(gMappedSlotOwner[k]==displayId)owned|=1u<<k;
@@ -3070,30 +3179,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         int pick=-1;
         for(unsigned k=0;k<maxSlots;++k) {
             if(!(allowedMask & (1u<<k)))continue;
-            if((reserved&(1u<<k)) || !(owned&(1u<<k)))continue;
+            if(((reserved&~reusable)&(1u<<k)) || !(owned&(1u<<k)))continue;
             if(pool[k].surface==surface && pool[k].memory==memory) {
                 const auto &cached=pool[k];
-                bool stale=false;
-                if(isVideo) {
-                    stale=cached.ubwc.active;
-                } else {
-                    stale=cached.ubwc.active ?
-                        (!backendActive || cached.mappedBackendGen!=backendStartedGen ||
-                         cached.mappedActivationSeq!=backendActivationSeq || !&native_dpu_ubwc_ready ||
-                         !native_dpu_ubwc_ready() || !&native_dpu_ubwc_companion_matches ||
-                         !native_dpu_ubwc_companion_matches(cached.anchorPhysical,cached.compMemory,true)) :
-                        !linearEligible(cached.anchorPhysical);
-                    if(!stale && cached.ubwc.active && &native_dpu_query_ubwc_surface) {
-                        uint32_t qTotal=0,qOff=0,qPitch=0,qFlag=0;
-                        if(!native_dpu_query_ubwc_surface(cached.anchorPhysical,&qTotal,&qOff,&qPitch,&qFlag) ||
-                           ((qTotal || qOff || qPitch || qFlag) &&
-                            (qTotal!=cached.ubwc.totalBytes || qOff!=cached.ubwc.pixelOffset ||
-                             qPitch!=cached.ubwc.pixelPitch || qFlag!=cached.ubwc.flagPitch))) {
-                            stale=true;
-                        }
-                    }
-                    if(!stale && cached.ubwc.active && !validUbwcCoverage(cached.ubwc,covW,covH))stale=true;
-                }
+                const bool stale=!backingCurrent(cached,isVideo) ||
+                    (cached.ubwc.active && !validUbwcCoverage(cached.ubwc,covW,covH));
                 if(!stale) {
                     pool[k].used=directClock;
                     if(backendActive && !pool[k].ubwc.active &&
@@ -3128,10 +3218,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         DirectSlot &slot=pool[pick];
         if(slot.surface) {
             publishSlotAnchor(displayId,unsigned(pick),0u);
-            const bool hadComp=(slot.compMemory!=nullptr);
-            if(slot.compMemory){slot.compMemory->complete();OSSafeReleaseNULL(slot.compMemory);}
-            if(slot.memory){if(!ml || !hadComp)slot.memory->complete();OSSafeReleaseNULL(slot.memory);}
-            OSSafeReleaseNULL(slot.surface);
+            RetiringBacking{slot.surface,slot.memory,slot.compMemory,ml!=nullptr}.release();
             slot={};
             native_legacy_direct[6]=native_legacy_direct[6]+1;
         }
@@ -3184,19 +3271,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(compMem){compMem->complete();compMem->release();}
             if(!ml || !compMem)memory->complete();
             native_legacy_direct[2]=native_legacy_direct[2]+1;
+            // Compressed memory cannot fall through to the linear copy path.
             return (ml && ubwc.active)?-2:-1;
         }
         surface->retain();memory->retain();
         const uint64_t firstPa=count?directPages[0]:0;
         const uint64_t midPa=count?directPages[count/2]:0;
         const uint64_t lastPa=count?directPages[count-1]:0;
-        const bool verifiedMapping=backendActive && !companionFailed && (ubwc.active || companionAbsentVerified);
+        const bool verifiedMapping=backendActive && !companionFailed && (isVideo || ubwc.active || companionAbsentVerified);
         slot={surface,memory,compMem,iova,count,directClock,firstPa,midPa,lastPa,anchorPa,++directMapGen,verifiedMapping?backendStartedGen:0ull,verifiedMapping?backendActivationSeq:0ull,ubwc};
         publishSlotAnchor(displayId,unsigned(pick),anchorPa);
         native_legacy_direct[1]=native_legacy_direct[1]+1;
         return pick;
     }
-    // Multi-layer GPU fence wait across all updated active layers (reserves scanout slots while pending).
+    // Multi-layer GPU fence wait uses the same active layer set on every retry.
     bool gpuWroteLayers(const OriginalLegacySwapRequest *request,const int *slots,unsigned count,E1Snapshot *outE1=nullptr) {
         traceGpuComplete=false;
         if(!outE1)outE1=&pendingE1;
@@ -3874,7 +3962,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         memcpy(dstRect,reinterpret_cast<const unsigned char *>(next)+kRequestRect1,sizeof(dstRect));
         if(!native_legacy_is_full_rect(srcRect,width,height) ||
            !native_legacy_is_full_rect(dstRect,width,height))return;
-        const uint64_t sourceStride=native_legacy_surface_stride(surface);
+        const uint64_t sourceStride=nativeSurfaceStride(surface);
         const uint64_t allocation=native_legacy_surface_allocation(surface);
         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
         if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
@@ -3994,23 +4082,40 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         uint64_t latchNow=mach_absolute_time();
         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
+        const bool latchWasCanceled=ml && ml->latchCanceled;
+        auto finishCanceled=[&]() {
+            latchRequest=nullptr;
+            ml->latchCanceled=false;
+            ml->activeRequest=nullptr;
+            transferred=false;
+            timedKickDeferred=false;
+            if(mlValidatedCount()==0u)mlSyncValidatedState();
+            kickSwapQueue();
+        };
         auto failConfirmation=[&]() {
             if(ml) {
                 for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
                     const int ps=ml->pendingSlots[l];
                     if(ps>=0 && ps<int(MultiLayerState::kMaxSlots))unconfirmedSlotMask|=(1u<<unsigned(ps));
                 }
-                ml->latchCanceled=false;
-                ml->activeRequest=nullptr;
+                for(auto &slot:ml->pendingSlots)slot=-1;
+                ml->pendingHasCounter=false;
+                ml->pendingActiveCount=0;
             } else if(pendingSlot>=0 && pendingSlot<int(kDirectSlots)) {
                 unconfirmedSlotMask|=(1u<<unsigned(pendingSlot));
             }
-            const auto *req=latchRequest;
-            latchRequest=nullptr;pendingSlot=-1;latchUsedBackend=false;latchBackendGen=0;
+            pendingSlot=-1;latchUsedBackend=false;latchBackendGen=0;
             backendConfirmSuspended=false;
+            publishProtectedScanoutState();
+            if(latchWasCanceled){finishCanceled();return;}
+            const auto *req=latchRequest;
+            latchRequest=nullptr;
             failUnshownSwap(req,canTimerKickNow());
         };
-        auto timeout=[&]() {recordSlotTimeoutDiagnostics();failConfirmation();};
+        auto timeout=[&]() {
+            if(!latchWasCanceled)recordSlotTimeoutDiagnostics();
+            failConfirmation();
+        };
         if(ns>=kBackendConfirmTimeoutNs){timeout();return;}
         if(!&sheng_display_standby_mmio_ready && !displayMmioReady())(void)tryRefreshFallbackAwake();
         const bool ready=displayMmioReady();
@@ -4054,7 +4159,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             // second time after returning true.
             if(!counterPending || lateBeforePoll) {
                 uint64_t backendConfirm=0;
-                pending=!b.ops->pollLatched(b.ops->context,&backendConfirm) || counterPending;
+                pending=!b.ops->pollLatched(b.ops->context,&backendConfirm);
             } else {
                 pending=true;
             }
@@ -4066,8 +4171,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         latchNow=mach_absolute_time();
         absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
         if(ns>=kBackendConfirmTimeoutNs){confirmation.release();timeout();return;}
-        const bool latchWasCanceled=(ml && ml->latchCanceled);
-        gpuTraceEvent(GpuTraceDisplayLatch,0,latchWasCanceled?0:traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
+        if(!latchWasCanceled)gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
         const bool late=ns>=50000000ull;
         if(pending && !late){armLatchTimer(false);return;}
         if(pending) {
@@ -4191,17 +4295,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                b.ops && b.ops->scanoutReleased)
                 b.ops->scanoutReleased(b.ops->context);
         }
-        stat(10);note(5,shownSlot,latchWasCanceled?nullptr:latchRequest);
+        if(latchWasCanceled){finishCanceled();return;}
+        stat(10);note(5,shownSlot,latchRequest);
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
-        if(latchWasCanceled) {
-            ml->latchCanceled=false;
-            ml->activeRequest=nullptr;
-            transferred=false;
-            timedKickDeferred=false;
-            if(mlValidatedCount()==0u)mlSyncValidatedState();
-            kickSwapQueue();
-            return;
-        }
         const uint64_t confirmedTime=latchNow;
         if(snapshotPin.active()) {
             const uint64_t seq=seqOf(request);
@@ -4219,6 +4315,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Returns BootTransition::Failed when the boot flip could not be submitted (Unsubmitted or superseded head):
     //   no timer is armed, and the caller must fail-retire the swap via failUnshownSwap().
     enum class BootTransition : uint8_t { Confirmed, Deferred, Failed };
+    FlipOutcome submitBootFlip(const OriginalLegacySwapRequest *request,BootCaller caller) {
+        uint32_t bootIova=kBootIova,bootStride=kBootStride;
+        if(bootMapping) {
+            const uint64_t pa=bootMapping->getPhysicalAddress();
+            PE_Video video={};
+            const bool haveStride=!PE_current_console(&video) && video.v_rowBytes && video.v_rowBytes<=0xffffull;
+            const bool haveAddress=pa && pa<=0xffffffffull;
+            if(ml && caller==BootCaller::Blank && (!haveAddress || !haveStride || video.v_baseAddr!=pa))
+                return FlipOutcome::Unsubmitted;
+            if(haveAddress)bootIova=uint32_t(pa);
+            if(haveStride)bootStride=uint32_t(video.v_rowBytes);
+        }
+        return flip(bootIova,bootStride,nullptr,request,caller);
+    }
     BootTransition directToBoot(const OriginalLegacySwapRequest *request=nullptr,BootCaller caller=BootCaller::None) {
         latchCoarseWake=false;
         if(!directOn)return bootScanoutCurrent()?BootTransition::Confirmed:BootTransition::Failed;
@@ -4237,16 +4347,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
-        uint32_t bootIova=kBootIova,bootStride=kBootStride;
-        if(bootMapping) {
-            const uint64_t bootPa=bootMapping->getPhysicalAddress();
-            if(bootPa && bootPa<=0xffffffffull)bootIova=uint32_t(bootPa);
-            PE_Video video={};
-            if(!PE_current_console(&video) && video.v_rowBytes && video.v_rowBytes<=0xffffull) {
-                bootStride=uint32_t(video.v_rowBytes);
-            }
-        }
-        const FlipOutcome outcome=flip(bootIova,bootStride,nullptr,request,caller);
+        const FlipOutcome outcome=submitBootFlip(request,caller);
         if(outcome==FlipOutcome::Busy) {
             if(reslotBudgetExpired(request))return BootTransition::Failed;
             // Backend busy or contended: keep scanning the current surface and retry from latchTick(); no linear fallback.
@@ -4416,6 +4517,11 @@ public:
     }
     void free() override {
         stopVsync();
+        // The single-layer cache survives stop/start. Live backings were
+        // moved to the global retirement table by stop().
+        for(auto &s:directSlots) {
+            if(s.surface)RetiringBacking{s.surface,s.memory,s.compMemory,false}.release();
+        }
         if(directPages){IOFreeData(directPages,size_t(directPagesCap?directPagesCap:8192u)*sizeof(uint64_t));directPages=nullptr;directPagesCap=0;}
         if(ml) {
             if(ml->planLock){IOSimpleLockFree(ml->planLock);ml->planLock=nullptr;}
@@ -4432,20 +4538,15 @@ public:
         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
             auto *d=static_cast<NativeLegacyDisplay *>(owner);
             d->disarmFenceWatch();
-            const int prevPendingSlot=d->pendingSlot;
-            const int prevShownSlot=d->shownSlot;
+            const uint32_t beforeBoot=d->scanoutSlotMask();
+            d->mlReleaseReservations();
             if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot(nullptr,BootCaller::Teardown);
             d->cancelGpuSwap();
+            const uint32_t afterBoot=d->scanoutSlotMask();
             const bool bootConfirmed=d->directBoot && !d->backendBootConfirmPending &&
-                                     d->shownSlot<0 && d->pendingSlot<0 && d->unconfirmedSlotMask==0;
-            // R9-B2: Fold any unconfirmed live/pending slots into unconfirmedSlotMask BEFORE clearing
-            // pendingSlot or calling clearStaged(), eliminating any protection gap during teardown.
-            if(!bootConfirmed) {
-                if(prevPendingSlot>=0 && prevPendingSlot<int(kDirectSlots))d->unconfirmedSlotMask|=(1u<<unsigned(prevPendingSlot));
-                if(prevShownSlot>=0 && prevShownSlot<int(kDirectSlots))d->unconfirmedSlotMask|=(1u<<unsigned(prevShownSlot));
-                if(d->pendingSlot>=0 && d->pendingSlot<int(kDirectSlots))d->unconfirmedSlotMask|=(1u<<unsigned(d->pendingSlot));
-                if(d->shownSlot>=0 && d->shownSlot<int(kDirectSlots))d->unconfirmedSlotMask|=(1u<<unsigned(d->shownSlot));
-            }
+                                     !afterBoot && !d->unconfirmedSlotMask;
+            // Snapshot every pipe before clearing the queue or republishing staged state.
+            if(!bootConfirmed)d->unconfirmedSlotMask|=beforeBoot|afterBoot;
             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
             d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
             d->clearBackendFlip(false);
@@ -4486,42 +4587,25 @@ public:
                 d->bootScanoutUncertain=false;
                 d->backendOwned=false;
             } else {
-                // Hardware quiescence is not established (void stop() may leave pending flushes, or display was asleep/linear).
-                // Preserve live and pending slots in unconfirmedSlotMask and keep backendOwned intact across restart.
-                if(prevShownSlot>=0 && prevShownSlot<int(kDirectSlots))
-                    d->unconfirmedSlotMask|=(1u<<unsigned(prevShownSlot));
-                if(prevPendingSlot>=0 && prevPendingSlot<int(kDirectSlots))
-                    d->unconfirmedSlotMask|=(1u<<unsigned(prevPendingSlot));
-                if(d->shownSlot>=0 && d->shownSlot<int(kDirectSlots))
-                    d->unconfirmedSlotMask|=(1u<<unsigned(d->shownSlot));
+                // A void stop callback alone cannot establish hardware quiescence.
                 d->bootScanoutUncertain=true;
             }
+            d->shownSlot=-1;
             if(d->ml) {
                 d->resetMultiLayerOnCancel();
-                for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
-                    if(!(d->unconfirmedSlotMask&(1u<<k)))publishSlotAnchor(d->displayId,k,0u);
-                    DirectSlot &s=d->ml->slots[k];
-                    if(s.surface && !(d->unconfirmedSlotMask&(1u<<k))) {
-                        const bool hadComp=(s.compMemory!=nullptr);
-                        if(s.compMemory){s.compMemory->complete();OSSafeReleaseNULL(s.compMemory);}
-                        if(s.memory){if(!hadComp)s.memory->complete();OSSafeReleaseNULL(s.memory);}
-                        OSSafeReleaseNULL(s.surface);
-                        s={};
-                    }
-                }
-                for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
-                    d->ml->shownSlots[l]=-1;
-                    d->ml->curLayerState[l]={};
-                    d->ml->nextLayerState[l]={};
-                    d->ml->valLayerState[l]={};
-                }
-                d->ml->curBackground=d->ml->nextBackground=d->ml->valBackground=0u;
-            } else {
-                for(unsigned k=0;k<kDirectSlots;++k) {
-                    if(!(d->unconfirmedSlotMask&(1u<<k)))publishSlotAnchor(d->displayId,k,0u);
-                }
+                d->resetMultiLayerStateFields();
+                d->mlSyncValidatedState();
             }
             d->publishProtectedScanoutState(ConfirmedScanout::None,true);
+            for(unsigned k=0;k<d->mlSlotCount();++k) {
+                if(d->unconfirmedSlotMask&(1u<<k))continue;
+                publishSlotAnchor(d->displayId,k,0u);
+                auto &s=d->mlSlotPool()[k];
+                if(d->ml && s.surface) {
+                    RetiringBacking{s.surface,s.memory,s.compMemory,true}.release();
+                    s={};
+                }
+            }
             d->fenceFor=nullptr;d->fenceTarget=0;d->fenceTarget1=0;d->fenceSince=0;d->fenceCaptured=false;d->fenceCapturedBothRings=false;d->fenceSlow=false;d->traceGpuComplete=false;
             d->timedKickDeferred=false;
             return kIOReturnSuccess;
@@ -4795,12 +4879,29 @@ public:
         if(!ml || !request)return false;
         if(latchRequest){stat(5);return true;}
         const bool gpuBypass=gpuBypassNext || (gpuBypassRequest==request);
+        auto retry=[&]() {
+            mlReleaseReservations();
+            releaseFenceForRequest(request);
+            if(reslotBudgetRequest!=request) {
+                reslotBudgetRequest=request;
+                reslotBudgetSince=mach_absolute_time();
+            }
+            if(reslotBudgetExpired(request)) {
+                native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+                failUnshownSwap(request,canTimerKickNow());
+                return true;
+            }
+            transferred=false;
+            pendingQueueKick=true;
+            armBackendFlipRetry();
+            return true;
+        };
+        if(reslotBudgetExpired(request))return retry();
         ValidatedPlan plan={};
         if(!mlCopyValidatedPlan(request,&plan)) {
             if(!mlAdoptUnvalidatedSwap(request) || !mlCopyValidatedPlan(request,&plan)) {
-                native_legacy_transfer_observed(kIOReturnSuccess,request,0);
-                transferred=true;
-                finishTransfer(request,true,mach_absolute_time());
+                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);
+                failUnshownSwap(request,canTimerKickNow());
                 return true;
             }
         }
@@ -4821,135 +4922,72 @@ public:
             if(plan.layers[l].active)plan.activeMask|=(1u<<l);
         }
         plan.blank=(plan.activeMask==0u);
-        if(plan.blank) {
-            if((plan.background & 0x00ffffffu)==0u) {
-                PE_Video blank={};
-                uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
-                const uint64_t blankLength=uint64_t(bw)*bh*4;
-                if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
-                   blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
-                   !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
-                    native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+        if(plan.blank && (plan.background & 0x00ffffffu)==0u) {
+            PE_Video blank={};
+            uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+            const uint64_t blankLength=uint64_t(bw)*bh*4;
+            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+               blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
+               !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+                native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+                failUnshownSwap(request,canTimerKickNow());
+                return true;
+            }
+            BootWrite write;
+            if(!beginBootWrite(write))return true;
+            const bool alreadyBlankInStandby=standbyRequested && bootPreFilledBlack && bootScanoutCurrent();
+            if(!alreadyBlankInStandby && !native_legacy_prepare_scanout()) {
+                native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+                failUnshownSwap(request,canTimerKickNow());
+                return true;
+            }
+            if(!bootPreFilledBlack) {
+                if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                    bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
+                    native_legacy_transfer_observed(kIOReturnBadArgument,request,0);
                     failUnshownSwap(request,canTimerKickNow());
                     return true;
                 }
-                BootWrite write;
-                if(!beginBootWrite(write))return true;
-                if(!native_legacy_prepare_scanout()) {
-                    native_legacy_transfer_observed(kIOReturnNotReady,request,0);
-                    failUnshownSwap(request,canTimerKickNow());
-                    return true;
-                }
-                if(!bootPreFilledBlack) {
-                    if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-                        bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
-                        native_legacy_transfer_observed(kIOReturnBadArgument,request,0);
-                        failUnshownSwap(request,canTimerKickNow());
-                        return true;
-                    }
-                    __asm__ volatile("dsb sy" ::: "memory");
-                    recordBootWrite();
-                    bootPreFilledBlack=true;
-                    shadowValid=false;
-                }
-                if(!waitDisplayAwake()) {
+                __asm__ volatile("dsb sy" ::: "memory");
+                recordBootWrite();
+                bootPreFilledBlack=true;
+                shadowValid=false;
+            }
+            if(!alreadyBlankInStandby) {
+                if(!bootCallerResuming && !waitDisplayAwake()) {
                     stat(8);note(8,-1,request);
                     failUnshownSwap(request,false);
                     return true;
                 }
-                const ActiveDpuBackend b=loadActiveDpuBackend();
-                if(b.contended) {
-                    pendingQueueKick=true;
-                    armBackendFlipRetry();
-                    return true;
-                }
-                if(backendActive && b.gen==backendStartedGen && b.ops && b.ops->blank) {
-                    if(!bootScanoutCurrent()) {
-                        if(!b.ops->blank(b.ops->context,true)) {
-                            if(reslotBudgetExpired(request)){failUnshownSwap(request,canTimerKickNow());return true;}
-                            backendFlipDeferred=true;backendFlipBoot=true;backendFlipRequest=request;
-                            backendFlipBootCaller=BootCaller::Blank;backendFlipSlot=-1;backendFlipStride=0;
-                            backendFlipSince=(reslotBudgetRequest==request && reslotBudgetSince)?reslotBudgetSince:mach_absolute_time();
-                            armBackendFlipRetry();
-                            transferred=true;
-                            return true;
-                        }
-                        bootSubmission=__atomic_add_fetch(&gScanoutSubmission,1ull,__ATOMIC_ACQ_REL);
-                        {
-                            BackendGuard guard(gLifecycleLock);
-                            gActivation.programmed=true;
-                            __atomic_store_n(&gRoutingDetached,false,__ATOMIC_RELEASE);
-                        }
-                        lastFlipUsedBackend=true;
-                        lastFlipBackendGen=b.gen;
-                        hasBackendLayout=false;
-                        beginBootConfirmation(request,BootCaller::Blank);
-                        armBackendFlipRetry();
-                        transferred=true;
-                        return true;
-                    }
-                } else {
-                    const BootTransition bt=directToBoot(request,BootCaller::Blank);
-                    if(bt==BootTransition::Deferred){transferred=true;return true;}
-                    if(bt==BootTransition::Failed){failUnshownSwap(request,canTimerKickNow());return true;}
-                }
-                hasBackendLayout=false;
-                noteScanTaken(request,&scanBlank);
-                shadowValid=false;
-                transferred=true;
-                native_legacy_frame_observed(1,0,0,0,0,0);
-                stat(8);note(8,-1,request);
-                native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
-                finishTransfer(request,false,mach_absolute_time());
-                if(mlValidatedCount()==0u)mlSyncValidatedState();
-                reconcileBlankStandbyAfter(request);
-                return true;
+                // blank(true) detaches fetches. A later copy requires the actual GOP route.
+                const BootTransition bt=directToBoot(request,BootCaller::Blank);
+                if(bt==BootTransition::Deferred){transferred=true;return true;}
+                if(bt==BootTransition::Failed){failUnshownSwap(request,canTimerKickNow());return true;}
             }
-            if(!gpuBypass && !native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
-            if(!waitDisplayAwake()){failUnshownSwap(request,false);return true;}
-            const ActiveDpuBackend b=loadActiveDpuBackend();
-            if(b.contended){pendingQueueKick=true;armBackendFlipRetry();return true;}
-            if(directBoot && backendActive && b.gen==backendStartedGen && b.ops && b.ops->blank) {
-                hasBackendLayout=false;
-                (void)b.ops->blank(b.ops->context,false);
-            }
-            ml->pendingHasCounter=false;
-            ml->pendingStartCounter=0u;
-            if(backendActive && b.gen==backendStartedGen && nativeDpuBackendHasV2(b.ops) && b.ops->frameCounter) {
-                const uint32_t fc=b.ops->frameCounter(b.ops->context);
-                if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
-            }
-            native_dpu::LayerDesc empty[native_dpu::kMaxLayers]={};
-            if(flipLayers(b,empty,0u,plan.background)) {
-                directBoot=false;
-                for(unsigned l=0;l<native_dpu::kMaxLayers;++l){ml->pendingSlots[l]=-1;ml->nextLayerState[l]={};}
-                ml->nextBackground=plan.background;
-                ml->pendingActiveCount=0u;
-                pendingSlot=-1;
-                latchUsedBackend=lastFlipUsedBackend;
-                latchBackendGen=lastFlipBackendGen;
-                noteScanTaken(request,&scanBlank);
-                native_legacy_swap_stage(1);
-                native_legacy_direct[0]=native_legacy_direct[0]+1;
-                stat(9);note(4,-1,request);noteFlipDelay(request);
-                shadowValid=false;
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-                if(activateOnlyPendingSwap(request))ml->activeRequest=request;
-#endif
-                latchRequest=request;transferred=true;
-                latchStart=mach_absolute_time();
-                publishProtectedScanoutState();
-                armLatchTimer(true);
-                return true;
-            }
-            transferred=true;finishTransfer(request,true,mach_absolute_time());
+            if(!bootWriteCurrent()){failUnshownSwap(request,canTimerKickNow());return true;}
+            hasBackendLayout=false;
+            noteScanTaken(request,&scanBlank);
+            shadowValid=false;
+            transferred=true;
+            native_legacy_frame_observed(1,0,0,0,0,0);
+            stat(8);note(8,-1,request);
+            native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
+            finishTransfer(request,false,mach_absolute_time());
             if(mlValidatedCount()==0u)mlSyncValidatedState();
+            reconcileBlankStandbyAfter(request);
             return true;
         }
-        if(!gpuBypass && !native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
+        if(!gpuBypass && !native_legacy_prepare_scanout())return retry();
+        // Resolve activation before selecting mappings or taking any producer targets.
+        refreshFrameBackend();
+        if(backendStartDeferred && !displayMmioReady()) {
+            if(!waitDisplayAwake()) {failUnshownSwap(request,false);return true;}
+            refreshFrameBackend();
+        }
+        if(backendStartDeferred || !backendActive ||
+           backendStartedGen!=__atomic_load_n(&gDpuBackendGen,__ATOMIC_ACQUIRE))return retry();
         int slots[native_dpu::kMaxLayers]={-1,-1,-1,-1};
-        int updatedSlots[native_dpu::kMaxLayers]={-1,-1,-1,-1};
-        unsigned updatedCount=0u,activeCount=0u;
+        unsigned activeCount=0u;
         native_dpu::LayerDesc descs[native_dpu::kMaxLayers]={};
         bool ok=true;
         bool hardUbwcReject=false;
@@ -4958,29 +4996,14 @@ public:
             if(!plan.layers[l].active)continue;
             if(!plan.layers[l].updated) {
                 const int prev=ml->shownSlots[l];
-                if(prev<0 || unsigned(prev)>=MultiLayerState::kMaxSlots || !ml->curLayerState[l].active) {
-                    plan.layers[l].active=false;
-                    plan.activeMask&=~(1u<<l);
-                    continue;
+                if(prev<0 || unsigned(prev)>=MultiLayerState::kMaxSlots || !ml->slots[prev].surface) {
+                    ok=false;break;
                 }
-                const DirectSlot &ds=ml->slots[prev];
-                const LayerCurState &cur=ml->curLayerState[l];
-                slots[l]=prev;
-                ml->allocatingSlotMask|=(1u<<unsigned(prev));
-                native_dpu::LayerDesc &ld=descs[l];
-                ld.active=true;
-                ld.format=cur.format;
-                ld.transfer=cur.transfer;
-                ld.stride=cur.stride;
-                ld.iova=ds.iova;
-                ld.geom=cur.geom;
-                ld.ubwc=cur.ubwc;
-                ld.video=cur.video;
-                ld.mrEligible=!cur.video.enabled() && !cur.ubwc.active && !cur.geom.scaled() &&
-                              cur.format!=native_dpu::kFmtRgba16f && cur.transfer==0u;
-                ld.surface={ds.physical,ds.midPhysical,ds.lastPhysical,ds.iova,ds.pages,ds.used,ds.anchorPhysical};
-                ++activeCount;
-                continue;
+                // Reuse the shown IOSurface, but resolve its backing again after a
+                // provider change. The old mapping remains pinned until latch.
+                plan.layers[l].surface=ml->slots[prev].surface;
+                if(!plan.layers[l].video.enabled())
+                    plan.layers[l].stride=uint32_t(nativeSurfaceStride(plan.layers[l].surface));
             }
             OSObject *surf=plan.layers[l].surface;
             IOMemoryDescriptor *mem=surf?native_legacy_surface_descriptor(surf):nullptr;
@@ -4992,7 +5015,6 @@ public:
             if(s<0){if(s==-2)hardUbwcReject=true;ok=false;break;}
             slots[l]=s;
             ml->allocatingSlotMask|=(1u<<unsigned(s));
-            updatedSlots[updatedCount++]=s;
             const DirectSlot &ds=ml->slots[s];
             native_dpu::LayerDesc &ld=descs[l];
             ld.active=true;
@@ -5009,108 +5031,109 @@ public:
             ld.stride=useUbwc?ds.ubwc.pixelPitch:plan.layers[l].stride;
             ld.mrEligible=!isVid && !ld.ubwc.active && !g.scaled() &&
                           ld.format!=native_dpu::kFmtRgba16f && ld.transfer==0u;
-            ld.surface={ds.physical,ds.midPhysical,ds.lastPhysical,ds.iova,ds.pages,ds.used,ds.anchorPhysical};
+            ld.surface={ds.physical,ds.midPhysical,ds.lastPhysical,ds.iova,ds.pages,ds.mapGen,ds.anchorPhysical};
             ++activeCount;
         }
         ml->allocatingSlotMask=0u;
-        if(ok && activeCount>0u) {
-            uint32_t resMask=0u;
-            native_dpu::SurfaceKey prepKeys[native_dpu::kMaxLayers]={};
-            uint32_t prepCount=0u;
-            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
-                if(slots[l]<0)continue;
-                resMask|=(1u<<unsigned(slots[l]));
-                const DirectSlot &ds=ml->slots[slots[l]];
-                if(plan.layers[l].updated && !descs[l].video.enabled() &&
-                   (descs[l].geom.scaled() || ds.compMemory!=nullptr)) {
-                    prepKeys[prepCount++]=descs[l].surface;
-                }
+        if(!ok) {
+            mlReleaseReservations();
+            releaseFenceForRequest(request);
+            native_legacy_direct[7]=native_legacy_direct[7]+1;
+            if(hardUbwcReject) {
+                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);
+                failUnshownSwap(request,canTimerKickNow());
+                return true;
             }
+            if(plan.activeMask==1u && plan.layers[0].updated && plan.layers[0].surface && !plan.layers[0].video.enabled() &&
+               nativeScanoutFormat(plan.layers[0].format,plan.layers[0].planes))return false;
+            return retry();
+        }
+        if(activeCount) {
+            uint32_t resMask=0u;
+            uint64_t anchors[kProtectedScanoutSlots]={},physicals[kProtectedScanoutSlots]={};
+            native_dpu::SurfaceKey prepKeys[native_dpu::kMaxLayers]={};
+            unsigned prepCount=0u;
+            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                auto &mapping=ml->fenceMappings[l];
+                if(slots[l]<0) {
+                    if(mapping.memory)releaseFenceForRequest(request);
+                    mapping={};
+                    continue;
+                }
+                const unsigned k=unsigned(slots[l]);
+                const auto &ds=ml->slots[k];
+                if(!mapping.matches(ds))releaseFenceForRequest(request);
+                mapping={ds.memory,ds.compMemory,ds.physical,ds.mapGen,ds.mappedBackendGen,ds.mappedActivationSeq};
+                resMask|=1u<<k;
+                anchors[k]=ds.anchorPhysical;
+                physicals[k]=ds.physical;
+                if(plan.layers[l].updated && !descs[l].video.enabled() &&
+                   (descs[l].geom.scaled() || ds.compMemory))prepKeys[prepCount++]=descs[l].surface;
+            }
+            if(!reserveScanoutMask(displayId,resMask,anchors,physicals))return retry();
             ml->reservedSlotMask=resMask;
             {
                 const ActiveDpuBackend b=loadActiveDpuBackend();
-                if(backendActive && b.gen==backendStartedGen && nativeDpuBackendHasV2(b.ops) && b.ops->reserveScanout) {
+                if(!b.ops || b.gen!=backendStartedGen)return retry();
+                if(nativeDpuBackendHasV2(b.ops) && b.ops->reserveScanout)
                     b.ops->reserveScanout(b.ops->context,prepCount?prepKeys:nullptr,prepCount);
-                }
             }
-            if(!gpuWroteLayers(request,updatedSlots,updatedCount,&pendingE1)) {
-                publishProtectedScanoutState();
+            if(!gpuWroteLayers(request,slots,native_dpu::kMaxLayers,&pendingE1)) {
                 transferred=true;
                 return true;
             }
-            if(!waitDisplayAwake()) {
-                mlReleaseReservations();
-                publishProtectedScanoutState();
-                failUnshownSwap(request,false);
-                return true;
-            }
-            const ActiveDpuBackend b=loadActiveDpuBackend();
-            if(b.contended) {
-                mlReleaseReservations();
-                publishProtectedScanoutState();
-                pendingQueueKick=true;
-                armBackendFlipRetry();
-                return true;
-            }
-            if(directBoot && backendActive && b.gen==backendStartedGen && b.ops && b.ops->blank) {
-                hasBackendLayout=false;
-                (void)b.ops->blank(b.ops->context,false);
-            }
-            ml->pendingHasCounter=false;
-            ml->pendingStartCounter=0u;
-            if(backendActive && b.gen==backendStartedGen && nativeDpuBackendHasV2(b.ops) && b.ops->frameCounter) {
-                const uint32_t fc=b.ops->frameCounter(b.ops->context);
-                if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
-            }
-            if(flipLayers(b,descs,native_dpu::kMaxLayers,plan.background)) {
-                mlReleaseReservations();
-                directBoot=false;
-                for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
-                    ml->pendingSlots[l]=slots[l];
-                    if(descs[l].active) {
-                        ml->nextLayerState[l]={true,descs[l].format,descs[l].transfer,descs[l].stride,
-                                               descs[l].geom,descs[l].video,descs[l].ubwc};
-                    } else {
-                        ml->nextLayerState[l]={};
-                    }
-                }
-                ml->nextBackground=plan.background;
-                ml->pendingActiveCount=activeCount;
-                pendingSlot=slots[0];
-                latchUsedBackend=lastFlipUsedBackend;
-                latchBackendGen=lastFlipBackendGen;
-                const void *scanPage=(slots[0]>=0 && ml->slots[slots[0]].memory)?static_cast<const void *>(ml->slots[slots[0]].memory):static_cast<const void *>(&scanBlank);
-                noteScanTaken(request,scanPage);
-                native_legacy_swap_stage(1);
-                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
-                stat(9);note(4,slots[0],request);noteFlipDelay(request);
-                shadowValid=false;
+        }
+        if(!waitDisplayAwake()) {
+            mlReleaseReservations();
+            failUnshownSwap(request,false);
+            return true;
+        }
+        const ActiveDpuBackend b=loadActiveDpuBackend();
+        if(!b.ops || b.gen!=backendStartedGen)return retry();
+        if(directBoot && b.ops->blank) {
+            hasBackendLayout=false;
+            (void)b.ops->blank(b.ops->context,false);
+        }
+        ml->pendingHasCounter=false;
+        ml->pendingStartCounter=0u;
+        if(nativeDpuBackendHasV2(b.ops) && b.ops->frameCounter) {
+            const uint32_t fc=b.ops->frameCounter(b.ops->context);
+            if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
+        }
+        if((activeCount && !layerMappingsCurrent(slots,descs)) ||
+           !flipLayers(b,descs,activeCount?native_dpu::kMaxLayers:0u,plan.background,request,slots))return retry();
+
+        directBoot=false;
+        bootPreFilledBlack=false;
+        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+            ml->pendingSlots[l]=slots[l];
+            if(slots[l]>=0)submittedAt[slots[l]]=slotSubmission;
+            if(descs[l].active) {
+                ml->nextLayerState[l]={true,descs[l].format,descs[l].transfer,descs[l].stride,
+                                       descs[l].geom,descs[l].video,descs[l].ubwc};
+            } else ml->nextLayerState[l]={};
+        }
+        ml->nextBackground=plan.background;
+        ml->pendingActiveCount=activeCount;
+        pendingSlot=slots[0];
+        latchUsedBackend=lastFlipUsedBackend;
+        latchBackendGen=lastFlipBackendGen;
+        latchRequest=request;transferred=true;
+        latchStart=mach_absolute_time();
+        clearReslotBudget(request);
+        if(activeCount)mlReleaseReservations();
+        else publishProtectedScanoutState();
+        const void *scanPage=slots[0]>=0?static_cast<const void *>(ml->slots[slots[0]].memory):&scanBlank;
+        noteScanTaken(request,scanPage);
+        native_legacy_swap_stage(1);
+        native_legacy_direct[0]=native_legacy_direct[0]+1;
+        if(activeCount)countFormat(5);
+        stat(9);note(4,slots[0],request);noteFlipDelay(request);
+        shadowValid=false;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-                if(activateOnlyPendingSwap(request))ml->activeRequest=request;
+        if(activateOnlyPendingSwap(request))ml->activeRequest=request;
 #endif
-                latchRequest=request;transferred=true;
-                latchStart=mach_absolute_time();
-                publishProtectedScanoutState();
-                armLatchTimer(true);
-                return true;
-            }
-        }
-        mlReleaseReservations();
-        if(fenceFor==request) {
-            disarmFenceWatch();
-            if(fenceTimer)fenceTimer->cancelTimeout();
-            fenceFor=nullptr;fenceSince=0;fenceCaptured=false;fenceSlow=false;
-        }
-        publishProtectedScanoutState();
-        native_legacy_direct[7]=native_legacy_direct[7]+1;
-        if(!hardUbwcReject && plan.activeMask==1u && plan.layers[0].surface && !plan.layers[0].video.enabled() &&
-           nativeScanoutFormat(plan.layers[0].format,plan.layers[0].planes)) {
-            return false;
-        }
-        native_legacy_transfer_observed(hardUbwcReject?kIOReturnBadArgument:kIOReturnNoMemory,request,0);
-        transferred=true;
-        finishTransfer(request,true,mach_absolute_time());
-        if(mlValidatedCount()==0u)mlSyncValidatedState();
+        armLatchTimer(true);
         return true;
     }
     void kickOnce() {
@@ -5144,9 +5167,8 @@ public:
             if(!ml){stat(4);return;}
             if(!mlAdoptUnvalidatedSwap(request)) {
                 stat(4);
-                native_legacy_transfer_observed(kIOReturnSuccess,request,0);
-                transferred=true;
-                finishTransfer(request,true,mach_absolute_time());
+                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);
+                failUnshownSwap(request,canTimerKickNow());
                 return;
             }
         }
@@ -5247,7 +5269,7 @@ public:
         const bool half=nativeHalf(format,planes);
         const uint32_t bpp=half?8u:4u;
         uint64_t length=(uint64_t)width*height*4;
-        uint64_t sourceStride=native_legacy_surface_stride(surface);
+        uint64_t sourceStride=nativeSurfaceStride(surface);
         uint64_t allocation=native_legacy_surface_allocation(surface);
         if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
            !nativeScanoutFormat(format,planes) ||
@@ -5603,7 +5625,6 @@ public:
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
             if(familyCurrentSwap()!=request){ml->activeRequest=nullptr;return false;}
 #endif
-            ml->activeRequest=nullptr;
         } else if(!activateOnlyPendingSwap(request)) {
             return false;
         }
@@ -5634,6 +5655,7 @@ public:
         pendingSwapTime=failed?0:confirmedTime;
 #endif
         IOMobileFramebufferLegacy::completeCurrentSwap();
+        if(ml && ml->activeRequest==request)ml->activeRequest=nullptr;
         pendingSwapTime=0;
         pendingSwapAbsTime=0;
         pendingSwapFailed=false;
@@ -5876,59 +5898,6 @@ public:
         // ignores this IOReturn. GOP exposes no hardware completion telemetry.
         if(count)*count=0;
         return kIOReturnUnsupported;
-    }
-#endif
-#if defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE) && NATIVE_LEGACY_CLEAR_SWAP_QUEUE
-    // macOS 27.3+: slot 470 is are_timings_enabled() (const predicate called even while the swap queue is active,
-    // e.g. from disp_has_no_clients_gated) and slot 471 is clear_up_swap_queue_gated() (called on timeout/cancel).
-    bool are_timings_enabled() const override {
-        return false;
-    }
-    void clear_up_swap_queue_gated() override {
-        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
-        disarmFenceWatch();
-        if(fenceTimer)fenceTimer->cancelTimeout();
-        const bool keepHardwareLatch=(ml && latchRequest!=nullptr);
-        if(!keepHardwareLatch) {
-            if(latchTimer)latchTimer->cancelTimeout();
-            if(latchRequest && phase1){Phase1Write update;obsInc(4);}
-            cancelBackendCommit();
-            latchRequest=nullptr;pendingSlot=-1;pendingE1={};
-            vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
-        } else {
-            // Keep pendingSlots pinned until hardware finishes latching the armed commit (<= 1 frame)
-            // so directSlot() can never evict/unmap a buffer the DPU is about to scan out.
-            ml->latchCanceled=true;
-            ml->activeRequest=nullptr;
-            mlReleaseReservations();
-            const IOInterruptState st=mlLock();
-            for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i)ml->plans[i]={};
-            for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->nextLayerState[l];
-            ml->valBackground=ml->nextBackground;
-            mlUnlock(st);
-            for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->stagedSlots[l]=-1;
-            ml->allocatingSlotMask=0u;
-        }
-        clearStaged();
-        for(auto &tk:takenSwaps)tk={};
-        scanReturn.reset();
-        snapshotPin.cancelPendingWork();
-        fenceFor=nullptr;fenceMemory=nullptr;fencePhysical=0;fenceMidPhysical=0;fenceLastPhysical=0;fenceMapGen=0;fenceBackendGen=0;
-        fenceUbwcActive=false;fenceUsedBackend=false;
-        fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceCapturedBothRings=false;fenceSlow=false;traceGpuComplete=false;
-        hasBackendLayout=false;
-        if(!keepHardwareLatch)resetMultiLayerOnCancel();
-        for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
-        cancelGpuSwap();
-        gpuBypassRequest=nullptr;gpuBypassNext=false;reslotBudgetRequest=nullptr;reslotBudgetSince=0;
-        if(!keepHardwareLatch)transferred=false;
-        pendingSwapTime=0;timedKickDeferred=false;bootPreFilledBlack=false;
-        publishProtectedScanoutState();
-        if(panelPowerOff || gPanelBlanked) {
-            standbyRequested=true;displayAwakeConfirmed=false;
-            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
-        }
-        IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
     }
 #endif
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -6226,13 +6195,13 @@ public:
                        nativeScanoutFormat(format,planes) &&
                        memory && memory->metaCast("IOMemoryDescriptor") &&
                        native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,
-                           native_legacy_surface_stride(surface),
+                           nativeSurfaceStride(surface),
                            native_legacy_surface_allocation(surface),memory->getLength())) {
                         reason=0;accepted=true;
                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
                     } else {
                         if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
-                        native_legacy_surface_rejected(surfW,surfH,format,planes,native_legacy_surface_stride(surface),
+                        native_legacy_surface_rejected(surfW,surfH,format,planes,nativeSurfaceStride(surface),
                             native_legacy_surface_allocation(surface),memory?memory->getLength():0);
                     }
                 }
@@ -6320,59 +6289,6 @@ public:
 #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
                 if(valid)valid=installDefaultSurface(width,height);
-#endif
-#if defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE) && NATIVE_LEGACY_CLEAR_SWAP_QUEUE
-    // macOS 27.3+: slot 470 is are_timings_enabled() (const predicate called even while the swap queue is active,
-    // e.g. from disp_has_no_clients_gated) and slot 471 is clear_up_swap_queue_gated() (called on timeout/cancel).
-    bool are_timings_enabled() const override {
-        return false;
-    }
-    void clear_up_swap_queue_gated() override {
-        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
-        disarmFenceWatch();
-        if(fenceTimer)fenceTimer->cancelTimeout();
-        const bool keepHardwareLatch=(ml && latchRequest!=nullptr);
-        if(!keepHardwareLatch) {
-            if(latchTimer)latchTimer->cancelTimeout();
-            if(latchRequest && phase1){Phase1Write update;obsInc(4);}
-            cancelBackendCommit();
-            latchRequest=nullptr;pendingSlot=-1;pendingE1={};
-            vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
-        } else {
-            // Keep pendingSlots pinned until hardware finishes latching the armed commit (<= 1 frame)
-            // so directSlot() can never evict/unmap a buffer the DPU is about to scan out.
-            ml->latchCanceled=true;
-            ml->activeRequest=nullptr;
-            mlReleaseReservations();
-            const IOInterruptState st=mlLock();
-            for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i)ml->plans[i]={};
-            for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->nextLayerState[l];
-            ml->valBackground=ml->nextBackground;
-            mlUnlock(st);
-            for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->stagedSlots[l]=-1;
-            ml->allocatingSlotMask=0u;
-        }
-        clearStaged();
-        for(auto &tk:takenSwaps)tk={};
-        scanReturn.reset();
-        snapshotPin.cancelPendingWork();
-        fenceFor=nullptr;fenceMemory=nullptr;fencePhysical=0;fenceMidPhysical=0;fenceLastPhysical=0;fenceMapGen=0;fenceBackendGen=0;
-        fenceUbwcActive=false;fenceUsedBackend=false;
-        fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceCapturedBothRings=false;fenceSlow=false;traceGpuComplete=false;
-        hasBackendLayout=false;
-        if(!keepHardwareLatch)resetMultiLayerOnCancel();
-        for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
-        cancelGpuSwap();
-        gpuBypassRequest=nullptr;gpuBypassNext=false;reslotBudgetRequest=nullptr;reslotBudgetSince=0;
-        if(!keepHardwareLatch)transferred=false;
-        pendingSwapTime=0;timedKickDeferred=false;bootPreFilledBlack=false;
-        publishProtectedScanoutState();
-        if(panelPowerOff || gPanelBlanked) {
-            standbyRequested=true;displayAwakeConfirmed=false;
-            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
-        }
-        IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
-    }
 #endif
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
                 if(valid && !publishDisplayAttributes(width,height))IOLog("NativeLegacyDisplay: display attributes not published\n");
@@ -6674,26 +6590,34 @@ extern "C" void native_dpu_unregister_backend(const NativeDpuBackendOps *ops) {
     if(&native_adreno_scanout_released)native_adreno_scanout_released();
 }
 extern "C" const NativeDpuBackendOps *native_dpu_active_backend(void) {
-    return loadActiveDpuBackend().ops;
+    // ABI identity token only. Capability reads and dispatch require a generation pin.
+    const ActiveDpuBackend backend=loadActiveDpuBackend();
+    return backend.ops;
 }
 // Global backend query shims for external callers (valid independently of display startup).
 extern "C" bool native_dpu_scanout_busy(uint64_t surfaceKey) {
     const ActiveDpuBackend b=loadActiveDpuBackend();
     if(b.contended)return true;
-    if(b.ops && b.ops->scanoutBusy && b.ops->scanoutBusy(b.ops->context,surfaceKey))return true;
-    if(surfaceKey==0u)return false;
     for(unsigned tries=0;;++tries) {
         const uint64_t seq=__atomic_load_n(&gRetiringSeq,__ATOMIC_SEQ_CST);
         if(!(seq&1ull)) {
+            // Retry a negative backend result if publication changed underneath it.
+            if(b.ops && b.ops->scanoutBusy && b.ops->scanoutBusy(b.ops->context,surfaceKey))return true;
+            if(!surfaceKey)return false;
             bool hit=__atomic_load_n(&gRetiringOverflow,__ATOMIC_ACQUIRE) ||
                 __atomic_load_n(&gPinnedAnchor,__ATOMIC_ACQUIRE)==surfaceKey ||
                 __atomic_load_n(&gPinnedPhysical,__ATOMIC_ACQUIRE)==surfaceKey;
-            if(__atomic_load_n(&gPendingSubmitActive,__ATOMIC_ACQUIRE))
-                hit|=__atomic_load_n(&gPendingSubmitAnchor,__ATOMIC_ACQUIRE)==surfaceKey ||
-                     __atomic_load_n(&gPendingSubmitPhysical,__ATOMIC_ACQUIRE)==surfaceKey;
+            const uint32_t pending=__atomic_load_n(&gPendingSubmitSlotMask,__ATOMIC_ACQUIRE);
             const uint32_t mask=__atomic_load_n(&gProtectedSlotMask,__ATOMIC_ACQUIRE);
             for(unsigned k=0;k<kProtectedScanoutSlots && !hit;++k) {
-                if(!(mask&(1u<<k)))continue;
+                const uint32_t bit=1u<<k;
+                if(pending&bit) {
+                    hit=__atomic_load_n(&gPendingSubmitAnchor[k],__ATOMIC_ACQUIRE)==surfaceKey ||
+                        __atomic_load_n(&gPendingSubmitPhysical[k],__ATOMIC_ACQUIRE)==surfaceKey;
+                }
+                if(hit || !(mask&bit))continue;
+                if(b.ops && b.ops->scanoutBusy && b.gen &&
+                   __atomic_load_n(&gProtectedSlotBackendGen[k],__ATOMIC_ACQUIRE)==b.gen)continue;
                 hit=__atomic_load_n(&gProtectedSlotAnchor[k],__ATOMIC_ACQUIRE)==surfaceKey ||
                     __atomic_load_n(&gProtectedSlotPhysical[k],__ATOMIC_ACQUIRE)==surfaceKey;
             }

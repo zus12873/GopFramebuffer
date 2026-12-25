@@ -49,6 +49,7 @@ reg_code = before_once(reg_code, '__atomic_store_n(&gRetiringReaderContended,1u,
 
 parts = [
     extract('    uint64_t vblankRegistration() const', '    static void hwVblankFired('),
+    extract('    uint32_t desiredDirectLayers(', '    void publishInitialLayerProperties('),
     extract('    void removeValidated(', '    uint64_t traceRequestIds'),
     extract('    bool startProducerSync()', '    uint32_t desiredDirectLayers(').replace('NativeLegacyDisplay::', 'Display::'),
     extract('    static bool validUbwcCoverage(', '    const IOMemoryDescriptor *fenceMemory=').replace('int directSlot(', 'int mapDirectSlot('),
@@ -75,7 +76,7 @@ parts = [
 
 # Also extract the production stop() revoke body and startDirect() readiness/backend-start body
 stop_revoke_body = hostify(extract(
-    '            const int prevPendingSlot=d->pendingSlot;',
+    '            const uint32_t beforeBoot=d->scanoutSlotMask();',
     '            d->fenceFor=nullptr;'))
 
 start_direct_body = hostify(extract(
@@ -107,6 +108,7 @@ client_methods = (presenter_part('void NativeGOPClient::stop(', 'void NativeGOPC
                   presenter_part('IOReturn NativeGOPClient::waitAction(', 'IOReturn NativeGOPClient::completeAction('))
 WEAK_SYMS_COMMON = r'''
 #include <cstdint>
+extern "C" unsigned native_ufs_dpu_state = 0x80000000u;
 extern "C" volatile uint32_t sheng_system_sleeping = 0;
 extern "C" volatile uint32_t gTestMmioReady = 1;
 extern "C" volatile uint32_t gStandbyWantOff = 0;
@@ -247,7 +249,11 @@ static uint64_t mach_continuous_time() { return gNow; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static unsigned gBootTransfer = 1, gBootRetire = 1, gBootSwapInfo = 1, gBootRelbuf = 1;
 static unsigned gEarlyRetire = 1;
+extern "C" unsigned native_ufs_dpu_state __attribute__((weak_import));
+static void (*duringLayerRead)() = nullptr;
 static bool PE_parse_boot_argn(const char *name, void *out, size_t) {
+    if (!std::strcmp(name, "dpu-scanout")) { *static_cast<unsigned *>(out) = 2; return true; }
+    if (!std::strcmp(name, "dpu-layers") && duringLayerRead) duringLayerRead();
     if (!std::strcmp(name, "early-retire")) { *static_cast<unsigned *>(out) = gEarlyRetire; return true; }
     if (!std::strcmp(name, "offline-legacy-transfer")) { *static_cast<unsigned *>(out) = gBootTransfer; return true; }
     if (!std::strcmp(name, "offline-legacy-retire")) { *static_cast<unsigned *>(out) = gBootRetire; return true; }
@@ -317,7 +323,7 @@ template <typename... Args> static uint64_t native_legacy_copy_diff(Args...) { +
 static IOMemoryDescriptor *gSurfaceDesc = nullptr;
 static uint32_t gSurfaceFormat = 0x42475241u, gSurfaceStride = 400;
 static IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *) { return gSurfaceDesc; }
-static uint64_t native_legacy_surface_stride(OSObject *) { return gSurfaceStride; }
+static uint64_t nativeSurfaceStride(OSObject *) { return gSurfaceStride; }
 static uint64_t native_legacy_surface_allocation(OSObject *) { return 100 * 50 * (gSurfaceFormat == 0x52476841u ? 8u : 4u); }
 static uint32_t native_legacy_surface_format(OSObject *) { return gSurfaceFormat; }
 static uint32_t native_legacy_surface_planes(OSObject *) { return 1; }
@@ -604,7 +610,9 @@ struct Display {
     uint32_t regs[0x20000 / 4] = {};
     volatile uint32_t *mdp = regs;
     DirectSlot directSlots[kDirectSlots] = {};
+''' + extract('    struct LayerMapping {', '    struct MultiLayerState {') + r'''
     struct MultiLayerState {
+        LayerMapping fenceMappings[native_dpu::kMaxLayers] = {};
         static constexpr unsigned kMaxSlots = native_dpu::kMaxDirectSlots;
         uint32_t slotMask = native_dpu::kDefaultSlotMask1Layer;
         uint32_t allocatingSlotMask = 0, reservedSlotMask = 0;
@@ -857,10 +865,9 @@ static void resetEnv(Display &d, bool withBackend = true, bool start = true) {
     __atomic_store_n(&gProtectedSlotMask, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gProtectedSlotLiveMask, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gProtectedOwnerDisplayId, 0ull, __ATOMIC_RELEASE);
-    __atomic_store_n(&gPendingSubmitActive, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gPendingSubmitDisplayId, 0ull, __ATOMIC_RELEASE);
-    __atomic_store_n(&gPendingSubmitAnchor, 0ull, __ATOMIC_RELEASE);
-    __atomic_store_n(&gPendingSubmitPhysical, 0ull, __ATOMIC_RELEASE);
+    gPendingSubmitDisplayId = 0;
+    for (auto &gen : gProtectedSlotBackendGen) gen = 0;
+    for (auto &backing : gRetiringBacking) backing = {};
     __atomic_store_n(&gRetiringKeyCount, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gRetiringReaderContended, 0u, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < kRetiringScanoutKeys; ++i) gRetiringKeys[i] = {0, 0, 0, 0};
@@ -1992,9 +1999,9 @@ static void testRound8Regressions() {
     static bool presentOk = false;
     NativeDpuBackendOps probeOps = gOps;
     probeOps.present = [](void *, const native_dpu::LayerDesc *, uint32_t, bool, uint64_t *) -> bool {
-        sawPendingDuringPresent = (__atomic_load_n(&gPendingSubmitActive, __ATOMIC_ACQUIRE) != 0) &&
-            (__atomic_load_n(&gPendingSubmitAnchor, __ATOMIC_ACQUIRE) == 0x52000000ull) &&
-            (__atomic_load_n(&gPendingSubmitPhysical, __ATOMIC_ACQUIRE) == 0x52000000ull);
+        sawPendingDuringPresent = (__atomic_load_n(&gPendingSubmitSlotMask, __ATOMIC_ACQUIRE) != 0) &&
+            (__atomic_load_n(&gPendingSubmitAnchor[0], __ATOMIC_ACQUIRE) == 0x52000000ull) &&
+            (__atomic_load_n(&gPendingSubmitPhysical[0], __ATOMIC_ACQUIRE) == 0x52000000ull);
         return presentOk;
     };
     assert(native_dpu_register_backend(&probeOps) == 0);
@@ -2005,7 +2012,7 @@ static void testRound8Regressions() {
     sawPendingDuringPresent = false; presentOk = false;
     assert(d.flip(0x1000u, 1024u, &d.directSlots[0]) == Display::FlipOutcome::Busy);
     assert(sawPendingDuringPresent);
-    assert(__atomic_load_n(&gPendingSubmitActive, __ATOMIC_ACQUIRE) == 0);
+    assert(__atomic_load_n(&gPendingSubmitSlotMask, __ATOMIC_ACQUIRE) == 0);
 
     // R8-B4: Live backend removal protects live keys WITHOUT blocking unrelated keys, and confirmed latch clears retiring keys
     resetEnv(d, true);
@@ -2156,7 +2163,7 @@ static void testRound9Regressions() {
     d.directSlots[0].mappedBackendGen = d.backendStartedGen;
     assert(d.flip(0x1000u, 400, &d.directSlots[0]) == Display::FlipOutcome::Busy);
     unregThread->join(); delete unregThread; unregThread = nullptr;
-    assert(__atomic_load_n(&gPendingSubmitActive, __ATOMIC_ACQUIRE) == 0);
+    assert(__atomic_load_n(&gPendingSubmitSlotMask, __ATOMIC_ACQUIRE) == 0);
     assert(__atomic_load_n(&gRetiringKeyCount, __ATOMIC_ACQUIRE) == 0);
     assert(!native_dpu_scanout_busy(0x65000000ull));
 
@@ -2220,7 +2227,7 @@ static void testRound10Regressions() {
     static bool sawReservationInCanScanout = false;
     static NativeDpuBackendOps rejectLinOps = gOps;
     rejectLinOps.canScanout = [](void *, const native_dpu::LayerDesc *, uint32_t) -> bool {
-        sawReservationInCanScanout = (__atomic_load_n(&gPendingSubmitActive, __ATOMIC_ACQUIRE) != 0u);
+        sawReservationInCanScanout = (__atomic_load_n(&gPendingSubmitSlotMask, __ATOMIC_ACQUIRE) != 0u);
         return false; // reject linear layout while !backendOwned
     };
     assert(native_dpu_register_backend(&rejectLinOps) == 0);
@@ -2233,7 +2240,7 @@ static void testRound10Regressions() {
     const unsigned relBeforeB5 = __atomic_load_n(&gScanoutReleasedCalls, __ATOMIC_RELAXED);
     assert(d.flip(0x20000000u, 400, &d.directSlots[1]) == Display::FlipOutcome::Submitted);
     assert(sawReservationInCanScanout && !d.lastFlipUsedBackend);
-    assert(__atomic_load_n(&gPendingSubmitActive, __ATOMIC_ACQUIRE) != 0u); // continuously held!
+    assert(__atomic_load_n(&gPendingSubmitSlotMask, __ATOMIC_ACQUIRE) != 0u); // continuously held!
     assert(__atomic_load_n(&gScanoutReleasedCalls, __ATOMIC_RELAXED) == relBeforeB5); // zero premature wake!
 
     // R10-I2 + R11-B1/M1: Non-empty retiring set + concurrent unregister writer drain + refuse.
@@ -2341,6 +2348,81 @@ static void blockCallback() {
 static void waitUntil(const std::atomic<bool> &condition) {
     while (!condition.load(std::memory_order_acquire)) std::this_thread::yield();
 }
+__attribute__((noinline)) static void testLayerCapabilityPin() {
+    Display d;
+    resetEnv(d, false);
+    auto *ops = new NativeDpuBackendOps(gOps);
+    ops->abiVersion = native_dpu::kBackendAbiVersionV2;
+    ops->capabilities = native_dpu::kCapMultiLayer | native_dpu::kCapDefaultMultiLayer;
+    ops->defaultMaxLayers = 3;
+    assert(native_dpu_register_backend(ops) == 0);
+    entered = false; resumeCallback = false;
+    duringLayerRead = blockCallback;
+    std::thread reader([&] { assert(d.desiredDirectLayers() == 3); });
+    waitUntil(entered);
+    std::atomic<bool> retired{false};
+    std::thread closer([&] {
+        native_dpu_unregister_backend(ops);
+        delete ops;
+        retired = true;
+    });
+    while (native_dpu_active_backend()) std::this_thread::yield();
+    assert(!retired);
+    resumeCallback = true;
+    reader.join(); closer.join();
+    duringLayerRead = nullptr;
+    assert(retired && d.desiredDirectLayers() == 1);
+    std::puts("PASS capability reads pin the backend until default layer count is copied");
+}
+
+__attribute__((noinline)) static void testMappingAndWriterExclusion() {
+    Display d;
+    resetEnv(d);
+    constexpr uint32_t mask = (1u << 1) | (1u << 8) | (1u << 11);
+    uint64_t anchors[kProtectedScanoutSlots] = {}, physicals[kProtectedScanoutSlots] = {};
+    for (unsigned k : {1u, 8u, 11u}) {
+        gMappedSlotOwner[k] = d.displayId;
+        anchors[k] = 0x100000 + k * 4096;
+        physicals[k] = 0x200000 + k * 4096;
+    }
+    gMappedSlotOwner[11] = d.displayId + 1;
+    assert(!reserveScanoutMask(d.displayId, mask, anchors, physicals));
+    assert(!gPendingSubmitSlotMask);
+    gMappedSlotOwner[11] = d.displayId;
+    assert(reserveScanoutMask(d.displayId, mask, anchors, physicals));
+    std::thread mapper([&] {
+        for (unsigned k : {1u, 8u, 11u}) {
+            assert(!mapScanoutSlot(d.displayId + 1, k, anchors, 1));
+            assert(!reserveScanout(d.displayId + 1, k, 1, 2));
+            assert(native_dpu_scanout_busy(anchors[k]) && native_dpu_scanout_busy(physicals[k]));
+        }
+    });
+    mapper.join();
+    assert(mappedSlots.empty());
+    d.publishProtectedScanoutState();
+    assert(!gPendingSubmitSlotMask);
+    OriginalLegacySwapRequest r;
+    setupSwap(r, &gSurf);
+    d.directSlots[1].anchorPhysical = anchors[1];
+    d.directSlots[1].physical = physicals[1];
+    d.queue = {&r}; d.validate(&r); d.kickSwapQueue();
+    assert(d.latchRequest == &r && (gProtectedSlotMask & 2u));
+    assert(!native_dpu_scanout_busy(anchors[1]) && !native_dpu_scanout_busy(physicals[1]));
+    gB.latched = true; d.latchTick();
+    assert(!mapScanoutSlot(d.displayId + 1, 1, anchors, 1));
+    assert(!native_dpu_scanout_busy(anchors[1]));
+    gB.busyResult = true;
+    assert(native_dpu_scanout_busy(anchors[1]));
+    gB.busyResult = false;
+    assert(d.snapshotPin.begin(1, &gMem)); d.publishProtectedScanoutState();
+    assert(native_dpu_scanout_busy(anchors[1]) && native_dpu_scanout_busy(physicals[1]));
+    d.finishSnapshotEnd();
+    assert(!native_dpu_scanout_busy(anchors[1]));
+    native_dpu_unregister_backend(&gOps);
+    assert(native_dpu_scanout_busy(anchors[1]));
+    std::puts("PASS atomic multi-slot ownership, backend writer policy, snapshot and retiring guards");
+}
+
 static void testGenerationRetirement() {
     for (bool boot : {false, true}) {
         Display d;
@@ -2631,7 +2713,7 @@ static void testRawFlipDuringRetirement() {
     b.directSlots[1].physical = b.directSlots[1].anchorPhysical = 0x56000000;
     assert(b.flip(Display::kBootIova, Display::kBootStride) == Display::FlipOutcome::Busy);
     assert(b.flip(0x20000000, 400, &b.directSlots[1]) == Display::FlipOutcome::Busy);
-    assert(b.lastFlipContended && !gPendingSubmitActive && !native_dpu_scanout_busy(0x56000000));
+    assert(b.lastFlipContended && !gPendingSubmitSlotMask && !native_dpu_scanout_busy(0x56000000));
     for (auto vig : Display::kVig)
         assert(!b.regs[(vig + 0x14) / 4] && !b.regs[(vig + 0x24) / 4]);
     assert(!b.regs[Display::kCtlFlush / 4]);
@@ -2827,7 +2909,7 @@ static void testRetirementDuringValidation() {
     resumeCallback = true;
     submit.join(); remove.join();
     assert(d.backendFlipDeferred && d.lastFlipContended && !d.backendOwned && !gB.presentCalls);
-    assert(!gPendingSubmitActive && gActivation.state == ActivationState::Empty);
+    assert(!gPendingSubmitSlotMask && gActivation.state == ActivationState::Empty);
     gNow += 500000; d.latchTick();
     assert(d.latchRequest == &r && !d.latchUsedBackend && d.regs[Display::kCtlFlush / 4] == 3);
     d.regs[Display::kCtlFlush / 4] = 0; d.latchTick();
@@ -3526,7 +3608,7 @@ static void testDelayedRawConfirmation(bool boot, bool afterPoll) {
     flush = 0; a.latchTick();
     assert(a.directBoot && !gRetiringSlotMask && !native_dpu_scanout_busy(memory.physical));
     assert(mapScanoutSlot(a.displayId, 2, pages, 1) && mappedSlots.size() == 3);
-    memory.complete(); memory.release(); surface.release();
+    assert(!memory.wires);
     gMem.complete(); gMem.release(); gSurf.release();
     std::printf("PASS raw %s confirmation rejected after newer submission %s\n",
                 boot ? "boot" : "slot", afterPoll ? "during publication" : "before polling");
@@ -3550,7 +3632,7 @@ static void testDisplacedMapping(bool backend) {
     beforeFlip = nullptr;
     assert(mappedSlots.size() == 2 && gMappedSlotOwner[3] == b.displayId);
     assert(a.backendFlipDeferred && a.lastFlipContended && !a.backendOwned);
-    assert(!gPendingSubmitActive && !gB.presentCalls && !a.regs[Display::kCtlFlush / 4]);
+    assert(!gPendingSubmitSlotMask && !gB.presentCalls && !a.regs[Display::kCtlFlush / 4]);
     gNow += 500000; a.latchTick();
     assert(!a.backendFlipDeferred && a.latchRequest == &r && a.latchUsedBackend == backend);
     assert(mappedSlots.size() == 3 && gMappedSlotOwner[a.pendingSlot] == a.displayId);
@@ -3619,7 +3701,7 @@ static void testExhaustedRetiringSlots(bool backend) {
     assert(gCompleted.size() == 2 && gCompleted[1] == &next && gCopyCalls == 1);
     gMem.complete(); gMem.release(); gSurf.release();
     for (unsigned i = 0; i < 4; ++i) {
-        memories[i].complete(); memories[i].release(); surfaces[i].release();
+        assert(!memories[i].wires);
     }
     std::printf("PASS four retiring slots force a confirmed %s boot flip before CPU fallback\n", backend ? "backend" : "raw");
 }
@@ -3653,7 +3735,7 @@ static void testRetiringSlotMapping() {
     assert(!b.latchRequest && !native_dpu_scanout_busy(oldMem.physical));
     assert(b.directSlot(&nextSurface, &nextMem) == live);
     assert(mappedSlots.size() == 3 && mappedSlots.back() == unsigned(live));
-    oldMem.complete(); oldMem.release(); oldSurface.release();
+    assert(!oldMem.wires);
     gMem.complete(); gMem.release(); gSurf.release();
     nextMem.complete(); nextMem.release(); nextSurface.release();
     std::puts("PASS retiring scanout keeps its shared SMMU slot until a replacement latches");
@@ -3891,7 +3973,7 @@ static void testMappedUbwcSubmission() {
     setupSwap(req, &gSurf);
     assert(d.gpuWrote(&req, &slot, nullptr) && gLastFence.first == companion.physical);
     assert(d.flip(slot.iova, 400, &slot, &req) == Display::FlipOutcome::NeedsReslot);
-    assert(!gDecoderReady && !gB.presentCalls && !gPendingSubmitActive);
+    assert(!gDecoderReady && !gB.presentCalls && !gPendingSubmitSlotMask);
     gDecoderReady = true;
     ++slot.mappedActivationSeq;
     assert(d.flip(slot.iova, 400, &slot, &req) == Display::FlipOutcome::NeedsReslot);
@@ -3984,6 +4066,9 @@ __attribute__((noinline)) static void testBackendLifecycle() {
     testLatchPublicationBarrier();
     testExclusiveActivationAndStop();
     testProtectionHandoffs();
+}
+// Keep large synthetic MMIO register files in separate ASan stack frames.
+__attribute__((noinline)) static void testFlipRegressions() {
     testFlipOutcomesAndPendingStride();
     testLinearFallbackTimeoutAndBootConfirm();
     testKickOnceBusyRetryAndCompletionReports();
@@ -4158,8 +4243,11 @@ __attribute__((noinline)) static void testBackendLifecycle() {
     }
 }
 int main() {
+    testLayerCapabilityPin();
+    testMappingAndWriterExclusion();
     testDisplayHandoffs();
     testBackendLifecycle();
+    testFlipRegressions();
     return 0;
 }
 '''
@@ -4193,3 +4281,10 @@ with tempfile.TemporaryDirectory(prefix='gop-flip-busy-') as td:
                     '-I', str(source.parent), str(root / 'test.cpp'), str(root / 'weak_absent.cpp'),
                     *absent_link, '-o', str(root / 'test_absent')], check=True)
     subprocess.run([str(root / 'test_absent')], check=True)
+
+    # 4. Symbol-absent fallback under the same concurrent handoffs.
+    subprocess.run([cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=thread', '-fno-omit-frame-pointer', '-pthread',
+                    '-I', str(source.parent), str(root / 'test.cpp'), str(root / 'weak_absent.cpp'),
+                    *absent_link, '-o', str(root / 'test_absent_tsan')], check=True)
+    subprocess.run([str(root / 'test_absent_tsan')], check=True)

@@ -29,7 +29,7 @@ if 'extern "C" void sheng_display_standby_wait_awake' in text:
     raise SystemExit('FAIL: sheng_display_standby_wait_awake must return bool, not void')
 if 'if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();' in text:
     raise SystemExit('FAIL: NativeLegacyDisplay.cpp ignores sheng_display_standby_wait_awake return value')
-for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            const int prevPendingSlot=d->pendingSlot;\n            const int prevShownSlot=d->shownSlot;\n            if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot(nullptr,BootCaller::Teardown);',
+for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            const uint32_t beforeBoot=d->scanoutSlotMask();\n            d->mlReleaseReservations();\n            if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot(nullptr,BootCaller::Teardown);',
              '                if(!waitDisplayAwake()) {\n                    stat(8);note(8,-1,request);\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                const BootTransition bt=directToBoot(request,BootCaller::Blank);',
              '                if(!waitDisplayAwake()) {\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                if(backendStartDeferred && displayMmioReady() &&\n                   ensureBackendStarted()==BackendStartStatus::Active && !directSlots[slot].ubwc.active) {',
              '        if(!waitDisplayAwake()) {\n            failUnshownSwap(request,false);\n            return;\n        }\n        if(reslotBudgetExpired(request)){failUnshownSwap(request,canTimerKickNow());return;}\n        const BootTransition bt=directToBoot(request,BootCaller::Copy);'):
@@ -48,7 +48,7 @@ def extract_method(start_marker, end_marker):
 validate_method = extract_method('    bool validateSwap(', '    // The original slot-188 caller')
 stage_method = extract_method('    void tryStageNext() {', '    void armLatchTimer(')
 refresh_method = extract_method('    void refreshFrameBackend() {', '\n    }\n') + '\n    }'
-boot_guard = extract_method('static uint64_t gScanoutSubmission=', 'static volatile uint64_t gPendingSubmitAnchor=')
+boot_guard = extract_method('static uint64_t gScanoutSubmission=', 'static uint64_t gPendingSubmitAnchor[')
 boot_method = extract_method('    bool beginBootWrite(', '    bool requestIsBlank(')
 kick_method = extract_method('    void kickOnce() {', '    // The GPU client reported')
 retire_en_method = extract_method('    bool retirementEnabled(', '    bool retireSwap(')
@@ -146,7 +146,7 @@ struct IOMemoryDescriptor : OSObject {
 
 struct FakeSurface : OSObject {
     IOMemoryDescriptor *mem;
-    uint64_t w, h, stride, alloc;
+    uint64_t w, h, stride, alloc, planeStride = 0;
     uint32_t fmt, planes;
     FakeSurface(IOMemoryDescriptor *m, uint64_t ww, uint64_t hh, uint64_t st, uint64_t al, uint32_t f, uint32_t pl)
         : OSObject("IOSurface"), mem(m), w(ww), h(hh), stride(st), alloc(al), fmt(f), planes(pl) {}
@@ -160,6 +160,11 @@ static uint64_t native_legacy_surface_allocation(OSObject *o) { return static_ca
 static uint32_t native_legacy_surface_format(OSObject *o) { return static_cast<FakeSurface *>(o)->fmt; }
 static uint32_t native_legacy_surface_planes(OSObject *o) { return static_cast<FakeSurface *>(o)->planes; }
 
+static uint64_t native_legacy_surface_plane_stride(OSObject *o, uint32_t plane) {
+    assert(!plane);
+    return static_cast<FakeSurface *>(o)->planeStride;
+}
+''' + extract_method('static inline uint64_t nativeSurfaceStride(', 'static inline uint8_t nativeReadSurfaceTransfer(') + r'''
 static inline bool nativeBgra(uint32_t f, uint32_t p) { return (f == 0x42475241U && !p) || (f == 0x26424741U && p <= 1); }
 static inline bool nativeHalf(uint32_t f, uint32_t p) { return f == 0x52476841U && !p; }
 static inline bool nativeScanoutFormat(uint32_t f, uint32_t p) { return nativeBgra(f, p) || nativeHalf(f, p); }
@@ -407,6 +412,15 @@ int main() {
         d.kickOnce();
         assert(gC.directSlotCalls == 1 && d.flipCalls == 1 && !d.directBoot && d.latchRequest == &req);
         assert(gC.directToBootCalls == 0 && gC.gpuOfferCalls == 0 && gC.flushCalls == 0);
+        /* &BGA may carry only a plane-zero stride. The staged flip must use it too. */
+        FakeSurface planar(&mem, dispW, dispH, 0, buf.size(), 0x26424741U, 1);
+        planar.planeStride = st;
+        auto next = makeReq(&planar, dispW, dispH, full, full, 1, 0, 0);
+        assert(d.validateSwap(&next));
+        d.pendingSlot = 2; d.nextUntaken = &next;
+        d.tryStageNext();
+        assert(d.stagedRequest == &next && d.stagedStride == st);
+        d.clearStaged(); d.nextUntaken = nullptr; d.pendingSlot = -1; d.removeValidated(&next);
         /* Clean latch state for next test. */
         d.latchRequest = nullptr; d.transferred = false; d.removeValidated(&req);
     }
@@ -423,7 +437,8 @@ int main() {
             }
         }
         IOMemoryDescriptor mem(srcBuf.data(), srcBuf.size());
-        FakeSurface surf(&mem, sw, sh, st, srcBuf.size(), 0x26424741U, 1); /* '&BGA' 1-plane */
+        FakeSurface surf(&mem, sw, sh, 0, srcBuf.size(), 0x26424741U, 1);
+        surf.planeStride = st; /* '&BGA' 1-plane */
         const uint32_t srcR[4] = {0, 0, sw, sh};
         const uint32_t dstR[4] = {0, 159, 3048, 1714};
         auto req = makeReq(&surf, dispW, dispH, srcR, dstR);
