@@ -316,7 +316,10 @@ static struct BackendMock {
     IOMemoryDescriptor *ubwcComp = nullptr;
     uint32_t ubwcTotal = 0, ubwcOff = 0, ubwcPitch = 0, ubwcFlag = 0;
     bool ubwcForceRetainFail = false;
-    bool ubwcMatchOverride = true;
+    bool ubwcForceMatch = false;
+    bool canScanoutEnforceSmartDma = false;
+    bool presentForceFail = false;
+    native_dpu::LayerDesc lastDryLayers[native_dpu::kMaxLayers] = {};
 } gB;
 
 static bool native_dpu_ubwc_ready(void) { return gB.ubwcReady; }
@@ -341,8 +344,13 @@ static bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_tota
     if (out_flag) *out_flag = gB.ubwcFlag;
     return true;
 }
-static bool native_dpu_ubwc_companion_matches(uint64_t pa, const IOMemoryDescriptor *mem, bool active) {
-    return gB.ubwcMatchOverride && (active ? pa == gB.ubwcAnchor && mem == gB.ubwcComp : pa != gB.ubwcAnchor);
+static bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc, bool cur_active) {
+    if (gB.ubwcForceMatch) return true;
+    if (gB.ubwcMatchOverride) {
+        return cur_active ? (anchor_pa == gB.ubwcAnchor && comp_desc == gB.ubwcComp) : (anchor_pa != gB.ubwcAnchor);
+    }
+    const bool found = (gB.ubwcAnchor != 0u && anchor_pa == gB.ubwcAnchor);
+    return (found == cur_active) && (!found || gB.ubwcComp == comp_desc);
 }
 static std::function<void()> beforeSlotMap;
 static bool refuseMapping = false;
@@ -436,6 +444,20 @@ static bool isBootLayout(const native_dpu::LayerDesc *layers, uint32_t count) {
 static bool mockCanScanout(void *, const native_dpu::LayerDesc *layers, uint32_t count) {
     if (isBootLayout(layers, count)) ++gBootLayoutChecks;
     ++gB.canScanoutCalls;
+    for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
+        gB.lastDryLayers[i] = (layers && i < count) ? layers[i] : native_dpu::LayerDesc{};
+    }
+    if (gB.canScanoutEnforceSmartDma && layers) {
+        unsigned activeCount = 0, mrCount = 0;
+        for (uint32_t i = 0; i < count && i < native_dpu::kMaxLayers; ++i) {
+            if (!layers[i].active) continue;
+            ++activeCount;
+            if (layers[i].ubwc.active) assert(!layers[i].mrEligible);
+            if (layers[i].mrEligible && !layers[i].ubwc.active && !layers[i].geom.scaled()) ++mrCount;
+        }
+        // Mimics 3-pipe RM needing at least one SmartDMA pair (>=2 mrEligible layers) to pack 4 layers.
+        if (activeCount >= 4u && mrCount < 2u) return false;
+    }
     if (duringCan) duringCan();
     return true;
 }
@@ -447,7 +469,7 @@ static bool mockPresentBg(void *, const native_dpu::LayerDesc *layers, uint32_t 
         gLastBootFlipStride = layers[0].stride;
         if (gB.deferBoot || (shengBootOnly && gLastBootFlipIova != 0xb8000000U)) return false;
     } else ++gB.presentCalls;
-    if (gB.refusePresent) return false;
+    if (gB.refusePresent || gB.presentForceFail) return false;
     gB.lastLayerCount = count;
     gB.lastBg = bg;
     gB.lastFastFlip = fastFlip;
@@ -1121,15 +1143,55 @@ int main() {
     d.latchTick();
     assert(d.latchRequest == nullptr && state.curBackground == 0xff223344U);
 
-    /* 7b. macOS transform guard */
-    auto reqTransformed = req4;
-    const uint32_t hflip = 5u;
-    std::memcpy(reqTransformed.raw + 0x268u + 1u * 4u, &hflip, 4);
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-    assert(!d.validateSwapMultiLayer(&reqTransformed));
-#else
-    assert(d.validateSwapMultiLayer(&reqTransformed));
-#endif
+    /* 7b. Disassembly-proven per-layer field checks on BOTH iOS 27 and macOS 26:
+           - Normal kern_SwapSetLayer defaults (rotation=0, uiEdgeMode=1, uiSoftEdgeCoverage=0.0f/-0.0f,
+             flagBit9=1 on layers 0 & 2, EDRCompensation.enable=0) MUST be ACCEPTED.
+           - Non-zero rotation[l] (1..7 at +0x268+l*4), uiEdgeMode[l] > 1 (+0x214+l*4),
+             non-zero uiSoftEdgeCoverage[l] (+0x258+l*4), or EDRCompensation[l].enable=1 (+0x22d+l*9+8)
+             MUST be REJECTED on BOTH iOS 27 and macOS 26. */
+    {
+        auto reqNormalIos = req4;
+        for (unsigned l = 0; l < 4u; ++l) {
+            const uint32_t edgeDefault = 1u;
+            const uint32_t negZero = (l & 1u) ? 0x80000000u : 0x00000000u;
+            std::memcpy(reqNormalIos.raw + 0x214u + l * 4u, &edgeDefault, 4);
+            std::memcpy(reqNormalIos.raw + 0x258u + l * 4u, &negZero, 4);
+        }
+        reqNormalIos.raw[0x229u + 0u] = 1u; // QuartzCore unconditionally sets flags&0x200 on layers 0 & 2!
+        reqNormalIos.raw[0x229u + 2u] = 1u;
+        assert(d.validateSwapMultiLayer(&reqNormalIos));
+        d.removeValidated(&reqNormalIos);
+
+        for (uint32_t rot = 1u; rot <= 7u; ++rot) {
+            auto reqRot = reqNormalIos;
+            std::memcpy(reqRot.raw + 0x268u + 1u * 4u, &rot, 4);
+            assert(!d.validateSwapMultiLayer(&reqRot));
+        }
+
+        auto reqBadEdge = reqNormalIos;
+        const uint32_t badEdge = 2u;
+        std::memcpy(reqBadEdge.raw + 0x214u + 2u * 4u, &badEdge, 4);
+        assert(!d.validateSwapMultiLayer(&reqBadEdge));
+
+        auto reqSoftEdge = reqNormalIos;
+        const uint32_t negHalf = 0xbf000000u; // -0.5f
+        std::memcpy(reqSoftEdge.raw + 0x258u + 0u * 4u, &negHalf, 4);
+        assert(!d.validateSwapMultiLayer(&reqSoftEdge));
+
+        auto reqEdrComp = reqNormalIos;
+        reqEdrComp.raw[0x22du + 3u * 9u + 8u] = 1u; // EDRCompensation[3].enable = 1
+        assert(!d.validateSwapMultiLayer(&reqEdrComp));
+
+        // Non-updated or disabled layer carrying non-zero bytes in +0x268/+0x214/+0x258/+0x22d MUST NOT reject!
+        OSObject *onlyLayer0[4] = {&sFull, nullptr, nullptr, nullptr};
+        auto reqDisabledDirty = makeMlReq(onlyLayer0, sRects, dRects, 0x00000003U, 0x00000002U, 0);
+        const uint32_t rot3 = 3u;
+        std::memcpy(reqDisabledDirty.raw + 0x268u + 1u * 4u, &rot3, 4); // layer 1 disabled (surf==nullptr)
+        std::memcpy(reqDisabledDirty.raw + 0x268u + 2u * 4u, &rot3, 4); // layer 2 not updated (!upd)
+        assert(d.validateSwapMultiLayer(&reqDisabledDirty));
+        d.removeValidated(&reqDisabledDirty);
+        d.mlSyncValidatedState();
+    }
 
     /* 7. UBWC coverage + staleness + hard reject (-2) */
     IOMemoryDescriptor ubwcSrc(0xc0000000ULL, 256 * 256 * 4);
@@ -1159,9 +1221,14 @@ int main() {
     assert(d.flipLayers(bAct, ubwcL, 1, 0xff000000U) && gB.lastFastFlip);
 
     IOMemoryDescriptor ubwcComp2(0xc1800000ULL, 8192 + 256 * 1024);
-    gB.ubwcComp = &ubwcComp2; gB.ubwcTotal = 8192 + 256 * 1024; gB.ubwcOff = 8192;
+    gB.ubwcComp = &ubwcComp2;
+    gB.ubwcTotal = 8192 + 256 * 1024;
+    gB.ubwcOff = 8192;
+    /* directSlot() MUST detect pixelOffset change via native_dpu_query_ubwc_surface even if forceMatch=true! */
+    gB.ubwcForceMatch = true;
     gB.ubwcMatchOverride = true;
     int slUbwc2 = d.directSlot(&ubwcSurf, &ubwcSrc, 256, 256, false);
+    gB.ubwcForceMatch = false;
     assert(slUbwc2 >= 0 && state.slots[slUbwc2].ubwc.pixelOffset == 8192);
     ubwcL[0].iova = state.slots[slUbwc2].iova;
     ubwcL[0].ubwc = state.slots[slUbwc2].ubwc;
@@ -1172,6 +1239,153 @@ int main() {
     gB.ubwcAnchor = 0xc2000000ULL;
     gB.ubwcForceRetainFail = true;
     assert(d.directSlot(&ubwcBadSurf, &ubwcBad, 256, 256, false) == -2);
+    gB.ubwcForceRetainFail = false;
+
+    /* 7d. validateSwapMultiLayer() UBWC dry-run parity:
+           - Populates dry[l].ubwc, dry[l].stride=ubwc.pixelPitch, dry[l].mrEligible=false with zero prepare() leak.
+           - Propagates ubwc through valLayerState across partial updates.
+           - Rejects SmartDMA-incompatible UBWC multi-layer combos at validateSwap (no silent kick drop!).
+           - Rejects invalid UBWC coverage / in-place pitch mismatch at validateSwap (matching directSlot hard-reject). */
+    {
+        IOMemoryDescriptor ubwcValSrc(0xc4000000ULL, 256 * 256 * 4);
+        IOMemoryDescriptor ubwcValComp(0xc5000000ULL, 4096 + 256 * 1280);
+        FakeSurface ubwcValSurf(&ubwcValSrc, 256, 256, 1024, 256 * 1024, 0x42475241U, 0);
+        gB.ubwcAnchor = 0xc4000000ULL;
+        gB.ubwcComp = &ubwcValComp;
+        gB.ubwcTotal = 4096 + 256 * 1280;
+        gB.ubwcOff = 4096;
+        gB.ubwcPitch = 1280; // wider than linear stride 1024 (valid for companion UBWC!)
+        gB.ubwcFlag = 64;
+
+        uint32_t uSRects[4][4], uDRects[4][4];
+        std::memcpy(uSRects, sRects, sizeof(sRects));
+        std::memcpy(uDRects, dRects, sizeof(dRects));
+        uDRects[1][0] = 10; uDRects[1][1] = 20; uDRects[1][2] = 256; uDRects[1][3] = 256; // unscaled UBWC on layer 1
+        uDRects[2][0] = 300; uDRects[2][1] = 400; uDRects[2][2] = 512; uDRects[2][3] = 512; // scaled 2x on layer 2
+        uDRects[3][0] = 650; uDRects[3][1] = 100; uDRects[3][2] = 512; uDRects[3][3] = 512; // scaled 2x on layer 3 (650+512=1162 <= 1206)
+
+        // 4 layers: layer 0 (unscaled linear -> mrEligible=true), layer 1 (unscaled UBWC -> mrEligible=false!),
+        // layers 2 & 3 (scaled -> mrEligible=false). Only 1 mrEligible layer -> SmartDMA 4-layer pack MUST REJECT!
+        OSObject *uSurfs4[4] = {&sFull, &ubwcValSurf, surfs[2], surfs[3]};
+        auto reqUbwcSmartDmaFail = makeMlReq(uSurfs4, uSRects, uDRects, 0x0000000fU, 0x00000000U, 0);
+        gB.canScanoutEnforceSmartDma = true;
+        const unsigned scanBefore = gB.canScanoutCalls;
+        assert(!d.validateSwapMultiLayer(&reqUbwcSmartDmaFail));
+        assert(gB.canScanoutCalls == scanBefore + 1);
+        assert(ubwcValSrc.prepared == 0);
+        assert(gB.lastDryLayers[1].ubwc.active);
+        assert(gB.lastDryLayers[1].ubwc.pixelOffset == 4096u);
+        assert(gB.lastDryLayers[1].ubwc.pixelPitch == 1280u);
+        assert(gB.lastDryLayers[1].stride == 1280u);
+        assert(!gB.lastDryLayers[1].mrEligible);
+        assert(gB.lastDryLayers[0].mrEligible);
+
+        // Same 4 layers with layer 1 NON-UBWC (linear) -> 2 mrEligible layers (0 & 1) -> SmartDMA pack ACCEPTS!
+        OSObject *linSurfs4[4] = {&sFull, surfs[1], surfs[2], surfs[3]};
+        auto reqLinSmartDmaOk = makeMlReq(linSurfs4, uSRects, uDRects, 0x0000000fU, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqLinSmartDmaOk));
+        assert(!gB.lastDryLayers[1].ubwc.active && gB.lastDryLayers[1].mrEligible);
+        d.removeValidated(&reqLinSmartDmaOk);
+        d.mlSyncValidatedState();
+
+        // 2 layers (layer 0 linear + layer 1 UBWC) -> ACCEPTED, populates valLayerState[1].ubwc,
+        // and propagates ubwc + mrEligible=false into a subsequent partial swap updating only layer 0!
+        OSObject *uSurfs2[4] = {&sFull, &ubwcValSurf, nullptr, nullptr};
+        auto reqUbwc2 = makeMlReq(uSurfs2, uSRects, uDRects, 0x0000000fU, 0x0000000cU, 0);
+        assert(d.validateSwapMultiLayer(&reqUbwc2));
+        assert(ubwcValSrc.prepared == 0);
+        assert(state.valLayerState[1].ubwc.active && state.valLayerState[1].stride == 1280u);
+
+        OSObject *uSwap0Only[4] = {&sFullB, nullptr, nullptr, nullptr};
+        auto reqUbwcPartial0 = makeMlReq(uSwap0Only, uSRects, uDRects, 0x00000001U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqUbwcPartial0));
+        assert(gB.lastDryLayers[1].ubwc.active);
+        assert(gB.lastDryLayers[1].stride == 1280u);
+        assert(!gB.lastDryLayers[1].mrEligible);
+
+        // Partial swap adding scaled layers 2 & 3 on top of inherited UBWC layer 1 -> STILL REJECTED!
+        OSObject *addScaled23[4] = {nullptr, nullptr, surfs[2], surfs[3]};
+        auto reqAddScaled23 = makeMlReq(addScaled23, uSRects, uDRects, 0x0000000cU, 0x00000000U, 0);
+        assert(!d.validateSwapMultiLayer(&reqAddScaled23));
+        assert(gB.lastDryLayers[1].ubwc.active && !gB.lastDryLayers[1].mrEligible);
+
+        d.removeValidated(&reqUbwcPartial0);
+        d.removeValidated(&reqUbwc2);
+        d.mlSyncValidatedState();
+        gB.canScanoutEnforceSmartDma = false;
+
+        // Invalid UBWC coverage (ubwcPitch=512 < 256*4=1024) -> hard rejected at validateSwapMultiLayer()!
+        gB.ubwcPitch = 512;
+        assert(!d.validateSwapMultiLayer(&reqUbwc2));
+        assert(ubwcValSrc.prepared == 0);
+
+        // In-place UBWC (ubwcComp == nullptr) with stride (1024) != ubwcPitch (1280) -> rejected at validateSwap!
+        gB.ubwcComp = nullptr;
+        gB.ubwcPitch = 1280;
+        assert(!d.validateSwapMultiLayer(&reqUbwc2));
+        assert(ubwcValSrc.prepared == 0);
+
+        // In-place UBWC with matching pitch & sufficient buffer length -> ACCEPTED!
+        IOMemoryDescriptor ubwcInPlace(0xc6000000ULL, 4096 + 256 * 1024);
+        FakeSurface ubwcInPlaceSurf(&ubwcInPlace, 256, 256, 1024, 256 * 1024, 0x42475241U, 0);
+        gB.ubwcAnchor = 0xc6000000ULL;
+        gB.ubwcComp = nullptr;
+        gB.ubwcTotal = 4096 + 256 * 1024;
+        gB.ubwcOff = 4096;
+        gB.ubwcPitch = 1024;
+        gB.ubwcFlag = 64;
+        OSObject *uInPlace2[4] = {&sFull, &ubwcInPlaceSurf, nullptr, nullptr};
+        auto reqInPlace = makeMlReq(uInPlace2, uSRects, uDRects, 0x0000000fU, 0x0000000cU, 0);
+        assert(d.validateSwapMultiLayer(&reqInPlace));
+        assert(ubwcInPlace.prepared == 0);
+        assert(gB.lastDryLayers[1].ubwc.active && !gB.lastDryLayers[1].mrEligible);
+        d.removeValidated(&reqInPlace);
+        d.mlSyncValidatedState();
+        gB.ubwcAnchor = 0;
+    }
+
+    /* 7e. kickOnceMultiLayer() failure while another swap is STILL queued MUST resync valLayerState
+           (purging the failed swap's unlatched layer edits while preserving the queued swap's updated layers). */
+    {
+        // Latch a known 2-layer baseline: layer 0 = sFull (1206x2622), layer 1 = surfs[1] at dx=10.
+        uint32_t bSRects[4][4], bDRects[4][4];
+        std::memcpy(bSRects, sRects, sizeof(sRects));
+        std::memcpy(bDRects, dRects, sizeof(dRects));
+        bDRects[1][0] = 10; bDRects[1][1] = 20; bDRects[1][2] = 256; bDRects[1][3] = 256;
+        OSObject *baseSurfs[4] = {&sFull, surfs[1], nullptr, nullptr};
+        auto reqBase = makeMlReq(baseSurfs, bSRects, bDRects, 0x8000000fU, 0x8000000cU, 0xff010203U);
+        assert(d.validateSwapMultiLayer(&reqBase));
+        assert(d.kickOnceMultiLayer(&reqBase));
+        gB.fc = 109; gB.ctlFlushReg = 0u; gNowUs += 1000;
+        d.latchTick();
+        assert(state.curLayerState[0].active && state.curLayerState[1].active && !state.curLayerState[2].active);
+        assert(state.curLayerState[1].geom.dx == 10u);
+
+        // Queue swap A (enables layer 2) followed by swap B (updates only layer 1 to dx=123, inherits layer 2 from A).
+        OSObject *surfsA[4] = {nullptr, nullptr, surfs[2], nullptr};
+        auto reqFailA = makeMlReq(surfsA, bSRects, bDRects, 0x00000004U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqFailA));
+        assert(state.valLayerState[2].active);
+
+        bDRects[1][0] = 123;
+        OSObject *surfsB[4] = {nullptr, surfs[1], nullptr, nullptr};
+        auto reqQueuedB = makeMlReq(surfsB, bSRects, bDRects, 0x00000002U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqQueuedB));
+        assert(state.valLayerState[2].active && state.valLayerState[1].geom.dx == 123u);
+        assert(d.mlValidatedCount() == 2u);
+
+        // Force swap A to fail at kickOnceMultiLayer() while swap B is still queued!
+        gB.presentForceFail = true;
+        assert(d.kickOnceMultiLayer(&reqFailA));
+        gB.presentForceFail = false;
+        assert(d.mlValidatedCount() == 1u); // reqQueuedB still queued!
+        // valLayerState[2] MUST be purged back to curLayerState[2] (inactive), while reqQueuedB's dx=123 is preserved!
+        assert(!state.valLayerState[2].active);
+        assert(state.valLayerState[1].active && state.valLayerState[1].geom.dx == 123u);
+
+        d.removeValidated(&reqQueuedB);
+        d.mlSyncValidatedState();
+    }
 
     /* 8. macOS TAILQ_INSERT_HEAD priority cursor preemption */
     auto reqDeskA = makeMlReq(lSurfs, sRects, dRects, 0x80000003U, 0x80000000U, 0xff000000U);
