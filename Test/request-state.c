@@ -31,6 +31,21 @@ int main(void) {
     for(uint32_t updated=0;updated<16;updated++)
         for(uint32_t disabled=0;disabled<16;disabled++)
             assert(!native_legacy_blank_state(updated,disabled,0) || (updated && updated==disabled));
+    // Multi-layer swap state validation (up to 4 layers + bit 31 background, arbitrary ARGB).
+    for(uint32_t updated=0;updated<16;updated++)
+        for(uint32_t completed=0;completed<16;completed++) {
+            int expected=!(completed & ~updated);
+            assert(native_legacy_multi_layer_state(updated,completed,0)==expected);
+            assert(native_legacy_multi_layer_state(updated,completed,0xff112233U)==expected);
+            assert(native_legacy_multi_layer_state(updated|0x80000000U,completed,0xff112233U)==expected);
+            assert(native_legacy_multi_layer_state(updated|0x80000000U,completed|0x80000000U,0x80abcdefU)==expected);
+            assert(!native_legacy_multi_layer_state(updated,completed|0x80000000U,0xff000000U));
+        }
+    assert(native_legacy_multi_layer_state(0x8000000fU,0x80000001U,0xff334455U));
+    assert(native_legacy_multi_layer_state(0x0000000fU,0x0000000fU,0x00000000U));
+    assert(!native_legacy_multi_layer_state(0x00000010U,0x00000000U,0xff000000U));
+    assert(!native_legacy_multi_layer_state(0x00000001U,0x00000010U,0xff000000U));
+    assert(!native_legacy_multi_layer_state(0x40000001U,0x00000000U,0xff000000U));
     {
         uint32_t frame[24];memset(frame,0xcc,sizeof(frame));
         assert(native_legacy_fill_pixels(frame,64,16,3,4,0xff000000U));

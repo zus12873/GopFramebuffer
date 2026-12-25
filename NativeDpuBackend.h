@@ -12,7 +12,12 @@
 namespace native_dpu {
 
 static constexpr uint32_t kBackendAbiVersion = 1U;
+static constexpr uint32_t kBackendAbiVersionV2 = 2U;
 static constexpr uint32_t kMaxLayers = 4U;
+static constexpr uint32_t kMaxDirectSlots = 12U;
+static constexpr uint32_t kDefaultSlotMask1Layer = 0x000fU;      // slots 0..3 only (1-layer default)
+static constexpr uint32_t kDefaultSlotMaskMultiDpSafe = 0x0f0fU; // slots 0..3, 8..11 (preserves DP 4..7, WB 12)
+static constexpr uint32_t kMaxAllowedSlotMask = 0x0fffU;         // slots 0..11 max; never touches WB slot 12
 static constexpr uint32_t kMaxSlotPages = 16384U; // 64 MiB at 4 KiB SMMU leaves
 
 // Pixel format FourCCs handled by enhanced DPU backends.
@@ -36,8 +41,9 @@ enum CapBits : uint64_t {
     kCapUbwcCompanion  = 1ULL << 7,
     kCapFastFlip       = 1ULL << 8,
     kCapSmmuLeafAudit  = 1ULL << 9,
-    kCapDynamicRefresh = 1ULL << 10,
-    kCapVfpDcs         = 1ULL << 11,
+    kCapDynamicRefresh    = 1ULL << 10,
+    kCapVfpDcs            = 1ULL << 11,
+    kCapDefaultMultiLayer = 1ULL << 12, // verified multi-layer backend: default dpu-layers to 4 (dpu-layers=1 opts out)
 };
 
 // Fence query status codes returned by querySurfaceFences.
@@ -138,6 +144,7 @@ struct SurfaceKey {
     uint32_t iova = 0;
     uint32_t pages = 0;
     uint64_t mappingSerial = 0;
+    uint64_t anchorPa = 0; // v2: original IOSurface physical anchor when UBWC companion is active
 };
 
 struct LayerDesc {
@@ -163,10 +170,12 @@ struct FetchLayout {
     Geometry geom[kMaxLayers] = {};
     UbwcInfo ubwc[kMaxLayers] = {};
     VideoInfo video[kMaxLayers] = {};
+    uint32_t background = 0;
 
-    static FetchLayout fromLayers(const LayerDesc *layers, uint32_t count)
+    static FetchLayout fromLayers(const LayerDesc *layers, uint32_t count, uint32_t backgroundArgb = 0U)
     {
         FetchLayout fl{};
+        fl.background = backgroundArgb;
         const uint32_t n = count < kMaxLayers ? count : kMaxLayers;
         for (uint32_t i = 0; i < n; ++i) {
             fl.active[i] = layers[i].active;
@@ -183,6 +192,7 @@ struct FetchLayout {
 
     bool matches(const FetchLayout &o) const
     {
+        if (background != o.background) return false;
         for (unsigned i = 0; i < kMaxLayers; ++i) {
             if (active[i] != o.active[i]) return false;
             if (!active[i]) continue;
@@ -191,11 +201,13 @@ struct FetchLayout {
                 return false;
             const auto &u = ubwc[i], &v = o.ubwc[i];
             if (u.active != v.active ||
-                (u.active && (u.pixelPitch != v.pixelPitch || u.flagPitch != v.flagPitch)))
+                (u.active && (u.pixelOffset != v.pixelOffset || u.pixelPitch != v.pixelPitch ||
+                              u.flagPitch != v.flagPitch || u.totalBytes != v.totalBytes)))
                 return false;
             const auto &a = video[i], &b = o.video[i];
             if (a.enabled() != b.enabled() ||
-                (a.enabled() && (a.yPitch != b.yPitch || a.uvPitch != b.uvPitch ||
+                (a.enabled() && (a.yBase != b.yBase || a.uvBase != b.uvBase ||
+                                 a.yPitch != b.yPitch || a.uvPitch != b.uvPitch ||
                                  a.matrix != b.matrix || a.tenBit != b.tenBit ||
                                  a.fullRange != b.fullRange || a.transfer != b.transfer)))
                 return false;
@@ -359,13 +371,59 @@ struct NativeDpuBackendOps {
     bool (*setRefreshRate)(void *ctx, uint32_t hz);
     uint32_t (*getRefreshRate)(void *ctx);
     bool (*scheduleVfpDcs)(void *ctx, const uint8_t *packet, uint32_t length, uint32_t flags);
+
+    // ABI v2 optional tail fields (zero-initialized by v1 positional aggregate initializers).
+    // Preserves exact v1 offsets for all fields above so v1 backends (e.g. ShengDpu9Backend)
+    // remain 100% source- and ABI-compatible.
+    bool (*presentWithBackground)(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
+                                  uint32_t backgroundArgb, bool fastFlip, uint64_t *outLatchHint) = nullptr;
+    uint32_t (*frameCounter)(void *ctx) = nullptr;
+    void (*reserveScanout)(void *ctx, const native_dpu::SurfaceKey *keys, uint32_t count) = nullptr;
+    uint32_t internalSlotMask = 0U; // 0 -> default (0x000fU 1-layer; 0x0f0fU multi-layer DP-safe; masked to 0x0fffU)
+    uint32_t defaultMaxLayers = 0U; // optional cap when kCapDefaultMultiLayer is set (0 -> kMaxLayers)
 };
 
 inline bool nativeDpuBackendOpsValid(const NativeDpuBackendOps *ops)
 {
+    if (ops == nullptr) return false;
+    const size_t v1Size = offsetof(NativeDpuBackendOps, presentWithBackground);
+    if (ops->abiVersion == native_dpu::kBackendAbiVersion) {
+        return ops->structSize == v1Size || ops->structSize == sizeof(NativeDpuBackendOps);
+    }
+    if (ops->abiVersion == native_dpu::kBackendAbiVersionV2) {
+        return ops->structSize == sizeof(NativeDpuBackendOps);
+    }
+    return false;
+}
+
+inline bool nativeDpuBackendHasV2(const NativeDpuBackendOps *ops)
+{
     return ops != nullptr &&
-           ops->abiVersion == native_dpu::kBackendAbiVersion &&
-           ops->structSize == sizeof(NativeDpuBackendOps);
+           ops->abiVersion >= native_dpu::kBackendAbiVersionV2 &&
+           ops->structSize >= sizeof(NativeDpuBackendOps);
+}
+
+inline uint32_t nativeDpuBackendDefaultLayers(const NativeDpuBackendOps *ops)
+{
+    if (!ops || !(ops->capabilities & native_dpu::kCapMultiLayer) ||
+        !(ops->capabilities & native_dpu::kCapDefaultMultiLayer)) {
+        return 1U;
+    }
+    if (nativeDpuBackendHasV2(ops) && ops->defaultMaxLayers >= 2U &&
+        ops->defaultMaxLayers <= native_dpu::kMaxLayers) {
+        return ops->defaultMaxLayers;
+    }
+    return native_dpu::kMaxLayers;
+}
+
+inline uint32_t nativeDpuBackendSlotMask(const NativeDpuBackendOps *ops, bool multiLayer)
+{
+    if (!multiLayer) return native_dpu::kDefaultSlotMask1Layer;
+    if (nativeDpuBackendHasV2(ops) && ops->internalSlotMask != 0U) {
+        const uint32_t masked = ops->internalSlotMask & native_dpu::kMaxAllowedSlotMask;
+        return masked ? masked : native_dpu::kDefaultSlotMask1Layer;
+    }
+    return native_dpu::kDefaultSlotMaskMultiDpSafe;
 }
 
 extern "C" {

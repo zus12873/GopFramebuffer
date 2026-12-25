@@ -32,7 +32,7 @@ void testFetchLayout()
     const auto flb = FetchLayout::fromLayers(b, 2);
     assert(fla.matches(flb));
 
-    // Geometry, format, UBWC pitch, or video matrix change breaks fast-flip match.
+    // Geometry, format, UBWC pitch, background, or video matrix change breaks fast-flip match.
     b[1].geom.dx = 104;
     assert(!fla.matches(FetchLayout::fromLayers(b, 2)));
     b[1].geom.dx = 100;
@@ -41,6 +41,46 @@ void testFetchLayout()
     b[1].format = kFmtL10r;
     b[0].ubwc = {true, 0x1000, 12288, 256, 0x2000000};
     assert(!fla.matches(FetchLayout::fromLayers(b, 2)));
+    // UBWC same-layout fast-flip match vs pixelOffset / totalBytes / pitch mismatch (rotation/resize re-layout).
+    LayerDesc u0[2] = {b[0], b[1]};
+    LayerDesc u1[2] = {b[0], b[1]};
+    u1[0].iova = 0x20000000U; // address ping-pong alone matches
+    assert(FetchLayout::fromLayers(u0, 2).matches(FetchLayout::fromLayers(u1, 2)));
+    u1[0].ubwc.pixelOffset = 0x2000; // different metadata plane offset MUST break fast-flip match!
+    assert(!FetchLayout::fromLayers(u0, 2).matches(FetchLayout::fromLayers(u1, 2)));
+    u1[0].ubwc.pixelOffset = 0x1000;
+    u1[0].ubwc.totalBytes = 0x2100000; // different total UBWC allocation size MUST break fast-flip match!
+    assert(!FetchLayout::fromLayers(u0, 2).matches(FetchLayout::fromLayers(u1, 2)));
+    u1[0].ubwc.totalBytes = 0x2000000;
+    u1[0].ubwc.flagPitch = 320;
+    assert(!FetchLayout::fromLayers(u0, 2).matches(FetchLayout::fromLayers(u1, 2)));
+    b[0].ubwc = {};
+    assert(!fla.matches(FetchLayout::fromLayers(b, 2, 0xff112233U)));
+    assert(FetchLayout::fromLayers(a, 2, 0xff112233U).matches(FetchLayout::fromLayers(b, 2, 0xff112233U)));
+
+    // YUV plane offsets (yBase / uvBase) must also match for fast-flip reuse.
+    LayerDesc v0[1]{};
+    v0[0].active = true;
+    v0[0].format = kFmtNv12Video;
+    v0[0].stride = 1920;
+    v0[0].iova = 0x10000000U;
+    v0[0].geom = {0, 0, 1920, 1080, 0, 0, 1920, 1080};
+    v0[0].video = {0, 2073600, 1920, 1920, 3110400, 709, false, false, 0};
+    LayerDesc v1[1] = {v0[0]};
+    v1[0].iova = 0x14000000U;
+    assert(FetchLayout::fromLayers(v0, 1).matches(FetchLayout::fromLayers(v1, 1)));
+    v1[0].video.uvBase = 2077696;
+    assert(!FetchLayout::fromLayers(v0, 1).matches(FetchLayout::fromLayers(v1, 1)));
+    v1[0].video.uvBase = 2073600;
+    v1[0].video.yBase = 4096;
+    assert(!FetchLayout::fromLayers(v0, 1).matches(FetchLayout::fromLayers(v1, 1)));
+
+    // Layer-count transitions (3 -> 2 -> 3 layers during rotation keyboard hide/show) MUST break fast-flip match.
+    LayerDesc rot3[3] = {a[0], a[1], a[1]};
+    rot3[2].geom = {0, 0, 1206, 120, 0, 0, 1206, 120};
+    LayerDesc rot2[3] = {rot3[0], {}, rot3[2]};
+    assert(!FetchLayout::fromLayers(rot3, 3).matches(FetchLayout::fromLayers(rot2, 3)));
+    assert(!FetchLayout::fromLayers(rot2, 3).matches(FetchLayout::fromLayers(rot3, 3)));
 }
 
 void testVideoValidation()
@@ -135,14 +175,72 @@ void testBackendOpsValidation()
     NativeDpuBackendOps ops{};
     assert(!nativeDpuBackendOpsValid(nullptr));
     assert(!nativeDpuBackendOpsValid(&ops));
-    ops.abiVersion = kBackendAbiVersion;
-    ops.structSize = sizeof(NativeDpuBackendOps);
-    ops.capabilities = kCapMultiLayer | kCapSmartDma | kCapQseed4 | kCapYuvNv12P010 |
-                       kCap10BitL10r | kCapFp16Rgha | kCapUbwcDirect | kCapFastFlip |
-                       kCapSmmuLeafAudit | kCapDynamicRefresh | kCapVfpDcs;
-    ops.name = "test-dpu";
-    assert(nativeDpuBackendOpsValid(&ops));
+
+    // ABI v1 backward compatibility (e.g. UniXNU-sheng ShengDpu9Backend.cpp):
+    // both v1 prefix size and full sizeof(NativeDpuBackendOps) are accepted;
+    // without kCapDefaultMultiLayer, default layers MUST stay 1 and 1-layer slot mask is 0x000fU.
+    const size_t v1Size = offsetof(NativeDpuBackendOps, presentWithBackground);
+    NativeDpuBackendOps v1Positional = {
+        kBackendAbiVersion,
+        static_cast<uint32_t>(v1Size),
+        kCapMultiLayer | kCapSmartDma | kCapQseed4 | kCapYuvNv12P010 |
+            kCap10BitL10r | kCapFp16Rgha | kCapUbwcDirect | kCapFastFlip |
+            kCapSmmuLeafAudit | kCapDynamicRefresh | kCapVfpDcs,
+        "sheng-dpu9-v1",
+        nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    };
+    assert(nativeDpuBackendOpsValid(&v1Positional));
+    assert(!nativeDpuBackendHasV2(&v1Positional));
+    assert(v1Positional.presentWithBackground == nullptr);
+    assert(v1Positional.frameCounter == nullptr);
+    assert(v1Positional.reserveScanout == nullptr);
+    assert(v1Positional.internalSlotMask == 0U);
+    assert(v1Positional.defaultMaxLayers == 0U);
+    assert(nativeDpuBackendDefaultLayers(&v1Positional) == 1U);
+    assert(nativeDpuBackendSlotMask(&v1Positional, false) == kDefaultSlotMask1Layer);
+    assert(nativeDpuBackendSlotMask(&v1Positional, true) == kDefaultSlotMaskMultiDpSafe);
+    assert((nativeDpuBackendSlotMask(&v1Positional, true) & 0x10f0U) == 0U); // DP 4..7 & WB 12 never touched!
+
+    v1Positional.structSize = sizeof(NativeDpuBackendOps);
+    assert(nativeDpuBackendOpsValid(&v1Positional));
+    assert(!nativeDpuBackendHasV2(&v1Positional));
+    assert(nativeDpuBackendDefaultLayers(&v1Positional) == 1U);
+
+    // ABI v2 backend with kCapDefaultMultiLayer (e.g. QcomDsiDcsDisplay fuxi):
+    // defaults to 4 layers without boot-args, advertises 0x0fffU (slots 0..11), masks out slot 12+ WB!
+    NativeDpuBackendOps v2{};
+    v2.abiVersion = kBackendAbiVersionV2;
+    v2.structSize = sizeof(NativeDpuBackendOps);
+    v2.capabilities = kCapMultiLayer | kCapDefaultMultiLayer | kCapUbwcCompanion | kCapFastFlip;
+    v2.name = "fuxi-dpu9-v2";
+    v2.internalSlotMask = 0xffffU; // intentionally includes bit 12+ to verify WB slot masking!
+    v2.defaultMaxLayers = 4U;
+    assert(nativeDpuBackendOpsValid(&v2));
+    assert(nativeDpuBackendHasV2(&v2));
+    assert(nativeDpuBackendDefaultLayers(&v2) == 4U);
+    assert(nativeDpuBackendSlotMask(&v2, false) == 0x000fU);
+    assert(nativeDpuBackendSlotMask(&v2, true) == 0x0fffU); // bit 12+ stripped!
+
+    // Custom defaultMaxLayers cap respected (e.g. 2 layers).
+    v2.defaultMaxLayers = 2U;
+    assert(nativeDpuBackendDefaultLayers(&v2) == 2U);
+    v2.defaultMaxLayers = 0U;
+    assert(nativeDpuBackendDefaultLayers(&v2) == kMaxLayers);
+
+    // v2 with v1Size rejected (must match full v2 structSize).
+    v2.structSize = static_cast<uint32_t>(v1Size);
+    assert(!nativeDpuBackendOpsValid(&v2));
+
+    // SurfaceKey carries anchorPa for UBWC companion tracking.
+    SurfaceKey sk{};
+    sk.first = 0x880000000ULL;
+    sk.anchorPa = 0x890000000ULL;
+    assert(sk.anchorPa == 0x890000000ULL);
+
     ops.abiVersion = 99;
+    ops.structSize = sizeof(NativeDpuBackendOps);
     assert(!nativeDpuBackendOpsValid(&ops));
 }
 

@@ -16,6 +16,20 @@ static inline int native_legacy_single_layer_state(uint32_t updated,
     return background == 0;
 }
 
+// Multi-layer swap state validation (up to 4 layers, bits 0..3 + bit 31 background).
+// kRequestMasks+4 is IOMFB's layers_completed/ready mask (set immediately for
+// disabled/null layers and ORed with (1<<l) by swap_submit_gated/swap_signal when
+// each surface's GPU render completes). Disabled layers are detected by
+// surfaces[l] == NULL (NOT by testing (completed >> l) & 1). Arbitrary ARGB
+// background colors are accepted.
+static inline int native_legacy_multi_layer_state(uint32_t updated,
+    uint32_t completed, uint32_t background) {
+    (void)background;
+    const uint32_t known = 0x8000000fU;
+    if (((updated | completed) & ~known) || (completed & ~updated)) return 0;
+    return 1;
+}
+
 // A swap that disables every updated layer over the black background asks the
 // display to show nothing. It carries no surface; presenting it is a solid fill,
 // not composition. Bit 31 is the background pseudo-layer, as above.
