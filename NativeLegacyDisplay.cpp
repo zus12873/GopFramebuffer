@@ -1808,7 +1808,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
         const uint64_t now=hwTs?hwTs:mach_absolute_time();
         if(gopVsyncPll)vsyncPllAnchor=now;
-        if(latchRequest || backendBootConfirmPending || backendFlipDeferred){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
+        if(latchRequest || backendBootConfirmPending || backendFlipDeferred){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}
         if(vsyncArmed && vsyncWanted() && vsyncTimer) {
             native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
             native_legacy_vsync_observed(1,vsyncHz);
@@ -5530,12 +5530,24 @@ public:
         }
         ml->pendingHasCounter=false;
         ml->pendingStartCounter=0u;
+        bool armedVblankForCounter=false;
         if(nativeDpuBackendHasV2(b.ops) && b.ops->frameCounter) {
+            if(backendActive && gopHwVblank && &sheng_dpu_vblank_arm) {
+                sheng_dpu_vblank_arm(true);
+                armedVblankForCounter=true;
+            }
             const uint32_t fc=b.ops->frameCounter(b.ops->context);
             if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
         }
         if((activeCount && !layerMappingsCurrent(slots,descs)) ||
-           !flipLayers(b,descs,activeCount?ml->maxLayers:0u,plan.background,request,slots))return retry();
+           !flipLayers(b,descs,activeCount?ml->maxLayers:0u,plan.background,request,slots)) {
+            ml->pendingHasCounter=false;
+            ml->pendingStartCounter=0u;
+            if(armedVblankForCounter && !vsyncWanted() && !latchRequest && !backendBootConfirmPending && !backendFlipDeferred && &sheng_dpu_vblank_arm) {
+                sheng_dpu_vblank_arm(false);
+            }
+            return retry();
+        }
 
         directBoot=false;
         bootPreFilledBlack=false;

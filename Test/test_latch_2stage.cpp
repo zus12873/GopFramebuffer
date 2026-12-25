@@ -290,11 +290,9 @@ struct FakeLatchDisplay {
     }
 
     // Fire the armed latchTimer at (timerDeadline + jitterTicks). Returns true iff latch completed.
-    bool fireLatchTimer(uint64_t jitterTicks = 0)
+    bool latchTick(bool chainNextFlip = false)
     {
-        assert(timerArmed && latchRequest);
-        timerArmed = false;
-        nowAbs = timerDeadline + jitterTicks;
+        assert(latchRequest);
         const uint64_t latchNow = nowAbs;
         const uint64_t ns = ((latchNow - latchStart) * 1000ull) / 24ull;  // 24 MHz -> ns
         const bool pending = forceStuckFlush || (latchNow < flipTargetVblank);
@@ -310,7 +308,37 @@ struct FakeLatchDisplay {
         if (late)
             ++lateCount;
         latchRequest = false;
+        if (chainNextFlip) {
+            // Mirror kickSwapQueue() / flipStagedNow() kicking the next swap synchronously inside latchTick().
+            nowAbs += usTo24MHz(20);
+            submitFlip();
+        }
         return true;
+    }
+
+    bool fireLatchTimer(uint64_t jitterTicks = 0)
+    {
+        assert(timerArmed && latchRequest);
+        timerArmed = false;
+        nowAbs = timerDeadline + jitterTicks;
+        return latchTick();
+    }
+
+    // Mirrors NativeLegacyDisplay::hwVblankTick(): real HW VBlank IRQ cancels latchTimer and clears
+    // latchCoarseWake BEFORE calling latchTick() so genuine HW-TE latches are never misclassified as
+    // CoarseOvershoot (and so a chained next flip kicked inside latchTick() keeps its new latchCoarseWake).
+    bool hwVblankTick(uint64_t hwTs, uint64_t workLoopDelayTicks = usTo24MHz(20), bool chainNextFlip = false)
+    {
+        const uint64_t now = hwTs ? hwTs : nowAbs;
+        nowAbs = now + workLoopDelayTicks;
+        if (gopVsyncPll)
+            vsyncPllAnchor = now;
+        if (latchRequest) {
+            timerArmed = false;
+            latchCoarseWake = false;
+            return latchTick(chainNextFlip);
+        }
+        return false;
     }
 
     // Mirrors NativeLegacyDisplay clean state transitions.
@@ -557,6 +585,99 @@ void testKillSwitchesAndABReduction()
     assert(!pllOff.latchCoarseWake);
 }
 
+void testHwVblankNoCoarseOvershoot()
+{
+    // 1. Single & 20-frame steady state where real HW VBlank IRQ fires before coarse latchTimer expires:
+    //    MUST NOT misclassify as CoarseOvershoot, MUST NOT reset vsyncPllAnchor to 0, and MUST keep
+    //    Stage 1 coarse sleep active on every subsequent frame (0 fine polls!).
+    {
+        FakeLatchDisplay d;
+        d.hwVblankEpoch = 10000000ull;
+        d.vsyncPllAnchor = d.hwVblankEpoch + usTo24MHz(400);  // slightly late anchor -> coarse deadline > HW VBlank
+        for (unsigned f = 0; f < 20; ++f) {
+            const uint64_t frameBase = d.hwVblankEpoch + uint64_t(f) * kPeriod120Hz;
+            d.nowAbs = frameBase + usTo24MHz(2000);
+            const uint64_t coarseBefore = d.latchCoarseSleeps;
+            const uint64_t fineBefore = d.latchFinePolls;
+            d.submitFlip();
+            assert(d.timerArmed && d.latchCoarseWake);
+            assert(d.latchCoarseSleeps == coarseBefore + 1);
+            assert(d.latchFinePolls == fineBefore);
+
+            // Real HW VBlank IRQ fires at exact flipTargetVblank before latchTimer expires.
+            const bool done = d.hwVblankTick(d.flipTargetVblank, usTo24MHz(20));
+            assert(done);
+            assert(!d.timerArmed);
+            assert(!d.latchRequest);
+            assert(!d.latchCoarseWake);
+            assert(d.latchCoarseOvershoots == 0);
+            assert(d.vsyncPllAnchor != 0);
+            assert(d.vsyncPllAnchor == d.flipTargetVblank + usTo24MHz(20));
+            assert(d.latchFinePolls == fineBefore);
+        }
+        assert(d.latchCoarseSleeps == 20);
+        assert(d.latchFinePolls == 0);
+        assert(d.latchCoarseOvershoots == 0);
+    }
+
+    // 2. HW VBlank fires while flush is still pending (e.g. early TE before flush latches):
+    //    clears latchCoarseWake, hands off to Stage 2 fine poll, keeps vsyncPllAnchor locked, 0 overshoots.
+    {
+        FakeLatchDisplay d;
+        d.hwVblankEpoch = 20000000ull;
+        d.vsyncPllAnchor = d.hwVblankEpoch;
+        d.nowAbs = d.hwVblankEpoch + usTo24MHz(2000);
+        d.submitFlip();
+        assert(d.timerArmed && d.latchCoarseWake);
+        // Simulate HW VBlank slightly before flipTargetVblank (pending == true).
+        const uint64_t earlyTs = d.flipTargetVblank - usTo24MHz(100);
+        const bool doneEarly = d.hwVblankTick(earlyTs, usTo24MHz(10));
+        assert(!doneEarly);
+        assert(d.latchRequest && d.timerArmed && !d.latchCoarseWake);
+        assert(d.vsyncPllAnchor == earlyTs);
+        assert(d.latchCoarseOvershoots == 0);
+        // Stage 2 fine poll finishes cleanly with AnchorLocked and 0 overshoots.
+        while (!d.fireLatchTimer(0)) {}
+        assert(!d.latchRequest && !d.latchCoarseWake);
+        assert(d.vsyncPllAnchor >= d.flipTargetVblank);
+        assert(d.latchCoarseOvershoots == 0);
+    }
+
+    // 3. Chained next swap kicked synchronously inside hwVblankTick() -> latchTick():
+    //    clearing latchCoarseWake BEFORE latchTick() MUST preserve the newly-kicked swap's latchCoarseWake==true!
+    {
+        FakeLatchDisplay d;
+        d.hwVblankEpoch = 30000000ull;
+        d.vsyncPllAnchor = d.hwVblankEpoch;
+        d.nowAbs = d.hwVblankEpoch + usTo24MHz(2000);
+        d.submitFlip();
+        assert(d.latchCoarseWake);
+        const uint64_t coarseBefore = d.latchCoarseSleeps;
+        const bool done = d.hwVblankTick(d.flipTargetVblank, usTo24MHz(20), /*chainNextFlip=*/true);
+        assert(done);
+        assert(d.latchCoarseOvershoots == 0);
+        assert(d.vsyncPllAnchor != 0);
+        // New chained swap immediately used Stage 1 coarse sleep AND kept latchCoarseWake==true!
+        assert(d.latchRequest && d.timerArmed && d.latchCoarseWake);
+        assert(d.latchCoarseSleeps == coarseBefore + 1);
+    }
+
+    // 4. Without HW VBlank, a genuine late coarse latchTimer firing STILL classifies as CoarseOvershoot!
+    {
+        FakeLatchDisplay d;
+        d.hwVblankEpoch = 40000000ull;
+        d.vsyncPllAnchor = d.hwVblankEpoch;
+        d.nowAbs = d.hwVblankEpoch + usTo24MHz(2000);
+        d.submitFlip();
+        assert(d.latchCoarseWake);
+        const bool done = d.fireLatchTimer(usTo24MHz(900));
+        assert(done);
+        assert(d.latchCoarseOvershoots == 1);
+        assert(d.vsyncPllAnchor == 0);
+        assert(!d.latchCoarseWake);
+    }
+}
+
 void testCleanResets()
 {
     auto setupInFlightCoarse = []() {
@@ -628,7 +749,8 @@ int main()
     testSteadyStateAndOvershootSelfHeal();
     testLateTimeoutHandling();
     testKillSwitchesAndABReduction();
+    testHwVblankNoCoarseOvershoot();
     testCleanResets();
-    std::puts("PASS test_latch_2stage: Stage 1 bounds (60/120/240Hz, 24MHz/1GHz, overflow-safe), Stage 2 handoff (<=450us, stale >16f, initial=false, pollAbs=0), 100-frame steady-state + 1-frame coarse overshoot self-heal, 50ms late guard, gop-latch-2stage=0/gop-vsync-pll=0 kill-switches (>=8x IRQ drop), clean resets (directToBoot/stopVsync/cancelSwapsAfterTimeout/stop)");
+    std::puts("PASS test_latch_2stage: Stage 1 bounds (60/120/240Hz, 24MHz/1GHz, overflow-safe), Stage 2 handoff (<=450us, stale >16f, initial=false, pollAbs=0), 100-frame steady-state + 1-frame coarse overshoot self-heal, hwVblankTick no-false-CoarseOvershoot + chained flip, 50ms late guard, gop-latch-2stage=0/gop-vsync-pll=0 kill-switches (>=8x IRQ drop), clean resets (directToBoot/stopVsync/cancelSwapsAfterTimeout/stop)");
     return 0;
 }
