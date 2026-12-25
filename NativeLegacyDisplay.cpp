@@ -340,9 +340,11 @@ extern "C" uint64_t native_legacy_surface_plane_element(OSObject *,uint32_t) __a
 extern "C" uint64_t native_legacy_surface_plane_size(OSObject *,uint32_t) __attribute__((weak_import));
 extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,uint32_t *) __attribute__((weak_import));
 // Optional weak backlight hooks for IOMFBBrightnessLevel setProperties() forwarding.
-extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t level_q16) __attribute__((weak_import));
-extern "C" IOReturn sheng_backlight_set_level(int32_t level_q16) __attribute__((weak_import));
-extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t nits_q16) __attribute__((weak_import));
+// Static arm64e.kernel linking cannot leave undefined weak_import symbols, so provide weak
+// defaults returning kIOReturnUnsupported and chain fallback hooks on that result.
+extern "C" __attribute__((weak)) IOReturn qcom_dsi_backlight_set_level(int32_t) { return kIOReturnUnsupported; }
+extern "C" __attribute__((weak)) IOReturn sheng_backlight_set_level(int32_t) { return kIOReturnUnsupported; }
+extern "C" __attribute__((weak)) IOReturn qcom_dsi_backlight_set_nits(int32_t) { return kIOReturnUnsupported; }
 // Panel power/blank state exported for TouchProbe: 0 = panel on, 1 = panel off or blanked.
 extern "C" {volatile uint32_t native_legacy_panel_off=0;}
 static bool gPanelBlanked=false;
@@ -5040,9 +5042,9 @@ public:
             if(OSNumber *lvl=OSDynamicCast(OSNumber,dict->getObject("IOMFBBrightnessLevel"))) {
                 const int32_t raw=static_cast<int32_t>(lvl->unsigned32BitValue());
                 setProperty("IOMFBBrightnessLevel",lvl);
-                if(&qcom_dsi_backlight_set_level)(void)qcom_dsi_backlight_set_level(raw);
-                else if(&sheng_backlight_set_level)(void)sheng_backlight_set_level(raw);
-                else if(&qcom_dsi_backlight_set_nits)(void)qcom_dsi_backlight_set_nits(raw);
+                if(qcom_dsi_backlight_set_level(raw)==kIOReturnUnsupported &&
+                   sheng_backlight_set_level(raw)==kIOReturnUnsupported)
+                    (void)qcom_dsi_backlight_set_nits(raw);
                 if(dict->getCount()==1)return kIOReturnSuccess;
             }
         }

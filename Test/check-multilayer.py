@@ -103,6 +103,7 @@ struct IOSimpleLock { int dummy; };
 static constexpr IOReturn kIOReturnSuccess = 0;
 static constexpr IOReturn kIOReturnBadArgument = -536870206;
 static constexpr IOReturn kIOReturnNotReady = -536870184;
+static constexpr IOReturn kIOReturnUnsupported = -536870201;
 static constexpr uint32_t kIOMemoryMapperNone = 0;
 
 static constexpr unsigned kRequestRect0 = 17, kRequestRect1 = 81;
