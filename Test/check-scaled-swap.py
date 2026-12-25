@@ -264,6 +264,7 @@ struct Display {
     const OriginalLegacySwapRequest *pendingReq = nullptr;
     const OriginalLegacySwapRequest *nextUntaken = nullptr;
     const OriginalLegacySwapRequest *latchRequest = nullptr;
+    const OriginalLegacySwapRequest *fenceFor = nullptr;
     const OriginalLegacySwapRequest *stagedRequest = nullptr;
     const OriginalLegacySwapRequest *gpuRequest = nullptr;
     uint64_t gpuTraceRequest = 0, gpuLength = 0, latchStart = 0, obsValidatedUs = 0;
@@ -276,6 +277,7 @@ struct Display {
     struct UbwcInfo { bool active = false; };
     struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t physical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; uint64_t mappedBackendGen = 0, mappedActivationSeq = 0; };
     DirectSlot directSlots[4] = {};
+    void *ml = nullptr;
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
     static inline const char scanBlank = 0;
@@ -287,6 +289,10 @@ struct Display {
         for (auto *e : validated) if (e && e == r) return true;
         return false;
     }
+    bool mlAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *) { return false; }
+    bool mlIsQueuedSwap(const OriginalLegacySwapRequest *) const { return false; }
+    bool validateSwapMultiLayer(const OriginalLegacySwapRequest *) { return false; }
+    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *) { return false; }
     void addValidated(const OriginalLegacySwapRequest *r) { validated[0] = r; }
     void removeValidated(const OriginalLegacySwapRequest *r) { if (validated[0] == r) validated[0] = nullptr; }
     unsigned validatedCount() const { return validated[0] ? 1u : 0u; }
@@ -666,6 +672,32 @@ int main() {
         native_legacy_panel_off = 0;
         d.removeValidated(&req);
     }
+
+    /* === 6. Multi-layer single-layer fallback (ml != nullptr, kickOnceMultiLayer returns false):
+              MUST skip 1-layer directSlot/directSlots[0..3] path and still wait on gpuWrote! === */
+    {
+        const uint64_t st = uint64_t(dispW) * 4 + 128;
+        std::vector<unsigned char> buf(size_t(st * dispH), 0x22);
+        IOMemoryDescriptor mem(buf.data(), buf.size());
+        FakeSurface surf(&mem, dispW, dispH, st, buf.size(), 0x42475241U, 0);
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        auto req = makeReq(&surf, dispW, dispH, full, full, 1, 0, 0);
+        int fakeMl = 1;
+        d.ml = &fakeMl;
+        d.directBoot = false;
+        d.addValidated(&req);
+        d.pendingReq = &req;
+        gC = {};
+        gC.gpuReady = false;
+        d.kickOnce();
+        assert(gC.directSlotCalls == 0 && gC.gpuWroteCalls == 1 && d.transferred && gC.directToBootCalls == 0);
+        gC.gpuReady = true;
+        d.transferred = false;
+        d.kickOnce();
+        assert(gC.directSlotCalls == 0 && gC.gpuWroteCalls == 2 && gC.directToBootCalls == 1 && gC.finishCalls == 1);
+        d.ml = nullptr;
+        d.pendingReq = nullptr;
+    }
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");
     return 0;
 }
@@ -673,6 +705,10 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     root = Path(directory)
+    retire_en_method = extract_method('    bool retirementEnabled(', '    bool retireSwap(').replace(
+        'const OriginalLegacySwapRequest *familyCurrentSwap() const {',
+        'static constexpr unsigned kLegacyCurrentSwap = 0;\n    const OriginalLegacySwapRequest *familyCurrentSwap() const {'
+    )
     wait_awake_method = extract_method('    bool displayMmioReady() {', '    void flipStagedNow() {')
     (root / 'methods.inc').write_text('\n'.join([refresh_method, stage_method, boot_method, kick_host, retire_en_method, finish_method, validate_method, wait_awake_method]))
     (root / 'test.cpp').write_text(harness)

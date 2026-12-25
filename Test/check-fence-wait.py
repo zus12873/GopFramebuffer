@@ -127,7 +127,7 @@ struct Display {
     IOService *gpuPresenter = nullptr;
     void release() {}
     struct UbwcInfo { bool active = false; };
-    struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t used = 0, physical = 0, midPhysical = 0, lastPhysical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; uint64_t mappedBackendGen = 0, mappedActivationSeq = 0; };
+    struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t used = 0, physical = 0, midPhysical = 0, lastPhysical = 0, anchorPhysical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; uint64_t mappedBackendGen = 0, mappedActivationSeq = 0; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
     const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *gpuBypassRequest = nullptr, *reslotBudgetRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
@@ -158,6 +158,7 @@ struct Display {
     unsigned waits = 0, passed = 0;
     void disarmFenceWatch() { fenceWatchArmed = false; }
     void clearStaged() {}
+    void resetMultiLayerOnCancel() {}
     void cancelBackendCommit() {}
     void publishProtectedScanoutState(bool = false) const {}
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
@@ -222,8 +223,8 @@ int main() {
         __atomic_store_n(&gDpuBackendOps, &ops, __ATOMIC_RELEASE);
         d.backendActive = true; d.backendStartedGen = gBackendGen;
         IOMemoryDescriptor mLin, mUbwc;
-        Display::DirectSlot sLin = {nullptr, &mLin, 0x1000u, 1, 0x1000ull, 0x1000ull, 0x1000ull, {false}};
-        Display::DirectSlot sUbwc = {nullptr, &mUbwc, 0x2000u, 2, 0x2000ull, 0x2000ull, 0x2000ull, {true}};
+        Display::DirectSlot sLin = {nullptr, &mLin, 0x1000u, 1, 0x1000ull, 0x1000ull, 0x1000ull, 0x1000ull, {false}};
+        Display::DirectSlot sUbwc = {nullptr, &mUbwc, 0x2000u, 2, 0x2000ull, 0x2000ull, 0x2000ull, 0x2000ull, {true}};
         OriginalLegacySwapRequest rUbwc;
         // 1. Linear fence initially pending (target 10, retired 5)
         assert(!d.gpuWrote(&rUbwc, &sLin) && d.fenceCaptured && d.fenceTarget == 10);
@@ -248,7 +249,7 @@ int main() {
         Display d;
         IOMemoryDescriptor primary, compA, compB;
         OriginalLegacySwapRequest req = {};
-        Display::DirectSlot slot = {nullptr, &primary, 0x3000u, 3, 0x9000ull, 0x9000ull, 0x9000ull, {false}, &compA, 9, 1, false};
+        Display::DirectSlot slot = {nullptr, &primary, 0x3000u, 3, 0x9000ull, 0x9000ull, 0x9000ull, 0x9000ull, {false}, &compA, 9, 1, false};
         querySurf = nullptr; queryBoth = nullptr; queryDetail = detail; queryLegacy = legacy; queryLockfree = nullptr; queryKnown = true; querySubmitted = 10; queryRetired = 9; d.fenceTimer = &d.timer;
         clockNow = 1000;
         assert(!d.gpuWrote(&req, &slot));
@@ -267,7 +268,7 @@ int main() {
         Display d;
         IOMemoryDescriptor mMode;
         OriginalLegacySwapRequest req = {};
-        Display::DirectSlot slot = {nullptr, &mMode, 0x4000u, 4, 0xA000ull, 0xA000ull, 0xA000ull, {false}, nullptr, 4, 1, 0};
+        Display::DirectSlot slot = {nullptr, &mMode, 0x4000u, 4, 0xA000ull, 0xA000ull, 0xA000ull, 0xA000ull, {false}, nullptr, 4, 1, 0};
         querySurf = nullptr; queryBoth = bothRingsFn; queryDetail = detail; queryLegacy = legacy; queryLockfree = nullptr;
         bothKnown = true; qR0Sub = 100; qR0Hw = 99; qR1Sub = 200; qR1Hw = 199;
         d.fenceTimer = &d.timer;

@@ -50,7 +50,7 @@ reg_code = before_once(reg_code, '__atomic_store_n(&gRetiringReaderContended,1u,
 parts = [
     extract('    uint64_t vblankRegistration() const', '    static void hwVblankFired('),
     extract('    void removeValidated(', '    uint64_t traceRequestIds'),
-    extract('    bool startProducerSync()', '    void startDirect()').replace('NativeLegacyDisplay::', 'Display::'),
+    extract('    bool startProducerSync()', '    uint32_t desiredDirectLayers(').replace('NativeLegacyDisplay::', 'Display::'),
     extract('    static bool validUbwcCoverage(', '    const IOMemoryDescriptor *fenceMemory=').replace('int directSlot(', 'int mapDirectSlot('),
     extract('    static bool resolveCpuSourceSignature(', '    static void fenceFired(').replace('bool gpuWrote(', 'bool queryProducer('),
 
@@ -497,6 +497,8 @@ static auto acquireHook = acquireCompanion;
 #define native_dpu_ubwc_ready (*readyHook)
 #define native_dpu_retain_ubwc_companion (*acquireHook)
 static std::vector<unsigned> mappedSlots;
+static bool (*queryUbwcHook)(uint64_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) = nullptr;
+#define native_dpu_query_ubwc_surface (*queryUbwcHook)
 static uint32_t native_ufs_dpu_map(unsigned k, const uint64_t *, unsigned count) {
     mappedSlots.push_back(k);
     return count ? (k + 1) * 0x10000000u : 0;
@@ -602,6 +604,51 @@ struct Display {
     uint32_t regs[0x20000 / 4] = {};
     volatile uint32_t *mdp = regs;
     DirectSlot directSlots[kDirectSlots] = {};
+    struct MultiLayerState {
+        static constexpr unsigned kMaxSlots = native_dpu::kMaxDirectSlots;
+        uint32_t slotMask = native_dpu::kDefaultSlotMask1Layer;
+        uint32_t allocatingSlotMask = 0, reservedSlotMask = 0;
+        int shownSlots[native_dpu::kMaxLayers] = {-1, -1, -1, -1};
+        int pendingSlots[native_dpu::kMaxLayers] = {-1, -1, -1, -1};
+        int stagedSlots[native_dpu::kMaxLayers] = {-1, -1, -1, -1};
+        struct LayerCurState { bool active = false; uint32_t format = 0; decltype(native_dpu::LayerDesc::geom) geom = {}; decltype(native_dpu::LayerDesc::video) video = {}; native_dpu::UbwcInfo ubwc = {}; } curLayerState[native_dpu::kMaxLayers] = {}, nextLayerState[native_dpu::kMaxLayers] = {}, valLayerState[native_dpu::kMaxLayers] = {};
+        uint32_t curBackground = 0, nextBackground = 0, valBackground = 0;
+        bool pendingHasCounter = false, haveFrameCounter = false, latchCanceled = false;
+        uint32_t pendingStartCounter = 0, lastFrameCounter = 0, pendingActiveCount = 0;
+        const OriginalLegacySwapRequest *activeRequest = nullptr;
+        DirectSlot slots[kMaxSlots] = {};
+    };
+    MultiLayerState *ml = nullptr;
+    uint32_t directPagesCap = 0;
+    DirectSlot *mlSlotPool() { return ml ? ml->slots : directSlots; }
+    const DirectSlot *mlSlotPoolConst() const { return ml ? ml->slots : directSlots; }
+    unsigned mlSlotCount() const { return ml ? MultiLayerState::kMaxSlots : kDirectSlots; }
+    unsigned mlValidatedCount() const { return 0; }
+    unsigned validatedCount() const { unsigned c = 0; for (auto *e : validated) if (e) ++c; return c; }
+    void mlPruneStaleValidated() {}
+    void mlSyncValidatedState() {}
+    bool isSlotPinned(int k) const {
+        if (k < 0) return false;
+        if (snapshotPin.isPinnedSlot(k) || (unconfirmedSlotMask & (1u << unsigned(k)))) return true;
+        if (ml) {
+            for (unsigned l = 0; l < native_dpu::kMaxLayers; ++l)
+                if (ml->shownSlots[l] == k || ml->pendingSlots[l] == k || ml->stagedSlots[l] == k) return true;
+            return (ml->reservedSlotMask & (1u << unsigned(k))) != 0;
+        }
+        return k == shownSlot || k == pendingSlot || k == stagedSlot ||
+               (backendFlipDeferred && !backendFlipBoot && k == backendFlipSlot);
+    }
+    void mlRemoveValidated(const OriginalLegacySwapRequest *) {}
+    bool mlIsQueuedSwap(const OriginalLegacySwapRequest *) const { return false; }
+    bool mlAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *) { return false; }
+    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *) { return false; }
+    void mlReleaseReservations() { if (ml) ml->reservedSlotMask = 0; }
+    void resetMultiLayerStateFields() {}
+    void resetMultiLayerOnCancel() {}
+    void maybeInitMultiLayer(const NativeDpuBackendOps *) {}
+    void publishOneLayer() {}
+    void removeProperty(const char *) {}
+    bool gpuWroteLayers(const OriginalLegacySwapRequest *, const int *, unsigned, void *) { return true; }
     Timer timer, fenceTimerObj, copyWakeTimer;
     Timer *latchTimer = &timer, *fenceTimer = &fenceTimerObj, *wakeTimer = nullptr;
     IOMemoryMap *bootMapping = nullptr;
