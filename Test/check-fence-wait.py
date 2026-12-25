@@ -130,9 +130,9 @@ struct Display {
     struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t used = 0, physical = 0, midPhysical = 0, lastPhysical = 0, anchorPhysical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; uint64_t mappedBackendGen = 0, mappedActivationSeq = 0; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
-    const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *gpuBypassRequest = nullptr, *reslotBudgetRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
+    const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *gpuBypassRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
     bool gpuBypassNext = false, panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = false;
-    uint64_t reslotBudgetSince = 0;
+    uint64_t validatedRetrySince[8] = {};
     const IOMemoryDescriptor *fenceMemory = nullptr;
     uint64_t fencePhysical = 0, fenceMidPhysical = 0, fenceLastPhysical = 0, fenceMapGen = 0, fenceBackendGen = 0;
     bool fenceUbwcActive = false, fenceUsedBackend = false, fenceCapturedBothRings = false;

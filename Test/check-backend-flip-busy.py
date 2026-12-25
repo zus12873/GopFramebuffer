@@ -171,7 +171,7 @@ static constexpr IOReturn kIOReturnBadArgument = -536870206;
 static constexpr IOReturn kIOReturnNoMemory = -536870211;
 static constexpr IOReturn kIOReturnNotReady = -536870184;
 static constexpr IOReturn kIOReturnUnsupported = -536870201;
-static constexpr uint32_t kIOMapAnywhere = 1, kIOMapReadOnly = 2, kIOMapCopybackCache = 4;
+static constexpr uint32_t kIOMapInhibitCache = 8, kIOMapAnywhere = 1, kIOMapReadOnly = 2, kIOMapCopybackCache = 4;
 static constexpr unsigned kRequestRect0 = 17, kRequestRect1 = 81;
 static constexpr unsigned kRequestDropReasons = 1136;
 static constexpr unsigned kRequestSurfaces = 3336;
@@ -196,9 +196,9 @@ struct IOMemoryDescriptor : OSObject {
     uint64_t physical = 0x51000000ull;
     unsigned wires = 0, reads = 0;
     bool failClientMap = false;
-    std::function<void()> onPrepare, onMap, onClientMap, afterFirstRow;
+    std::function<void()> onPrepare, onMap, onClientMap, afterFirstRow, onComplete;
     int prepare() { ++wires; if (onPrepare) onPrepare(); return 0; }
-    void complete() { assert(wires); --wires; }
+    void complete() { assert(wires); if (onComplete) onComplete(); --wires; }
     uint64_t getPhysicalSegment(uint64_t off, uint64_t *length, unsigned) {
         assert(wires && off < len); *length = len - off; return physical + off;
     }
@@ -452,9 +452,8 @@ static void bkStop(void *ctx) {
     auto *b = static_cast<Backend *>(ctx);
     assert(!b->mmioTrap);
     ++b->stopCalls;
-    // An idle start leaves firmware routing alone. Stopping a programmed
-    // mixer detaches both VIG pipes, and start alone cannot restore them.
-    if (b->routed) ctlFetchPipeActive = 0;
+    // A stop detaches firmware routing even before the first presentation.
+    ctlFetchPipeActive = 0;
     b->routed = b->started = b->unlatched = b->hasPending = b->latched = false;
 }
 static bool bkScanoutBusy(void *ctx, uint64_t) {
@@ -559,6 +558,7 @@ Timer *Timer::next = nullptr;
 using IOTimerEventSource = Timer;
 struct IOWorkLoop {
     unsigned adds = 0;
+    void removeEventSource(Timer *) { assert(adds); --adds; }
     IOReturn addEventSource(Timer *) { ++adds; return kIOReturnSuccess; }
     template<class Action> IOReturn runAction(Action action, void *owner, void *arg = nullptr) {
         return action(owner, arg, nullptr, nullptr, nullptr);
@@ -568,6 +568,26 @@ static std::vector<const OriginalLegacySwapRequest *> gCompleted;
 static std::vector<uint64_t> gCompletedTimes;
 static std::vector<IOReturn> gCollectRcs;
 static bool gActivateOk = true;
+static IOMemoryMap regsMap;
+struct IODeviceMemory : OSObject {
+    static IODeviceMemory *withRange(unsigned, unsigned) {
+        static IODeviceMemory device;
+        device.retain();
+        return &device;
+    }
+    IOMemoryMap *map(unsigned) { regsMap.retain(); return &regsMap; }
+};
+static size_t allocatedBytes;
+static void *IOMallocData(size_t bytes) {
+    assert(!allocatedBytes);
+    allocatedBytes = bytes;
+    return std::malloc(bytes);
+}
+static void IOFreeData(void *p, size_t bytes) {
+    assert(p && bytes && bytes == allocatedBytes);
+    std::free(p);
+    allocatedBytes = 0;
+}
 struct Display {
     static constexpr size_t kLegacyCurrentSwap = 0;
     static constexpr size_t kLegacySwapInfoTime = 8;
@@ -611,7 +631,13 @@ struct Display {
     volatile uint32_t *mdp = regs;
     DirectSlot directSlots[kDirectSlots] = {};
 ''' + extract('    struct LayerMapping {', '    struct MultiLayerState {') + r'''
+    using IOInterruptState = unsigned;
+    IOInterruptState mlLock() const { return 0; }
+    void mlUnlock(IOInterruptState) const {}
     struct MultiLayerState {
+        struct Plan { bool valid; const OriginalLegacySwapRequest *request; uint64_t retrySince; } plans[32] = {};
+        bool ubwcEnabled = true;
+        uint64_t ubwcCaps = native_dpu::kCapUbwcCompanion | native_dpu::kCapUbwcDirect;
         LayerMapping fenceMappings[native_dpu::kMaxLayers] = {};
         static constexpr unsigned kMaxSlots = native_dpu::kMaxDirectSlots;
         uint32_t slotMask = native_dpu::kDefaultSlotMask1Layer;
@@ -647,16 +673,24 @@ struct Display {
                (backendFlipDeferred && !backendFlipBoot && k == backendFlipSlot);
     }
     void mlRemoveValidated(const OriginalLegacySwapRequest *) {}
-    bool mlIsQueuedSwap(const OriginalLegacySwapRequest *) const { return false; }
+''' + extract('    bool mlIsQueuedSwap(', '    void mlPruneStaleValidated(') + r'''
     bool mlAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *) { return false; }
-    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *) { return false; }
+    MultiLayerState *promoteOnStart = nullptr;
+    unsigned promotedKicks = 0;
+    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *r) {
+        if (!promoteOnStart) return false;
+        assert(ml == promoteOnStart && pendingSwapRequest() == r && !fenceFor);
+        ++promotedKicks;
+        return true;
+    }
     void mlReleaseReservations() { if (ml) ml->reservedSlotMask = 0; }
     void resetMultiLayerStateFields() {}
     void resetMultiLayerOnCancel() {}
-    void maybeInitMultiLayer(const NativeDpuBackendOps *) {}
+    void maybeInitMultiLayer(const NativeDpuBackendOps *) {
+        if (promoteOnStart) ml = promoteOnStart;
+    }
     void publishOneLayer() {}
     void removeProperty(const char *) {}
-    bool gpuWroteLayers(const OriginalLegacySwapRequest *, const int *, unsigned, void *) { return true; }
     Timer timer, fenceTimerObj, copyWakeTimer;
     Timer *latchTimer = &timer, *fenceTimer = &fenceTimerObj, *wakeTimer = nullptr;
     IOMemoryMap *bootMapping = nullptr;
@@ -712,7 +746,7 @@ struct Display {
     void validate(const OriginalLegacySwapRequest *r, bool isBlank = false) {
         if (isBlank) { gPanelBlanked = true; __atomic_store_n(&native_legacy_panel_off, 1u, __ATOMIC_RELEASE); }
         else { const bool wb = gPanelBlanked; gPanelBlanked = false; if (!panelPowerOff) { if (wb) standbyRequested = false; __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE); if (wb) sheng_display_standby_notify(false); resumeSuspendedConfirmation(); } }
-        for (auto &e : validated) if (!e) { e = r; return; }
+        for (unsigned i = 0; i < 8; ++i) if (!validated[i]) { validated[i] = r; validatedRetrySince[i] = 0; return; }
     }
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
     uint64_t validatedMachAt(const OriginalLegacySwapRequest *) const { return 0; }
@@ -798,6 +832,13 @@ struct Display {
     void runProductionStopRevoke() {
         Display *d = this;
 ''' + stop_revoke_body + r'''
+    }
+    IOMemoryMap *mdpMap = nullptr;
+    static void latchFired() {}
+''' + hostify(extract('    void releaseDirectResources()', '        if(!unconfirmedSlotMask){backendOwned=false;backendStartedGen=0;}')).replace('NativeLegacyDisplay::', 'Display::') + r'''
+    }
+    void shutdownDirect() {
+''' + extract('        if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())', '        vsyncPllAnchor=0;') + r'''
     }
     void runProductionStartDirectInit() {
 ''' + start_direct_body + r'''
@@ -2061,10 +2102,11 @@ static void testRound8Regressions() {
         assert(d.lastFlipContended && !d.backendOwned);
     }
 
-    // R8-I6: NeedsReslot preserves 50 ms deadline in reslotBudgetSince
+    // R8-I6: NeedsReslot preserves 50 ms deadline across retries
     resetEnv(d, true);
     OriginalLegacySwapRequest rI6; setupSwap(rI6, &gSurf, 806);
-    d.reslotBudgetRequest = &rI6; d.reslotBudgetSince = 1000ull;
+    d.validate(&rI6);
+    d.reslotSince(&rI6, 1000ull);
     gNow = 1000ull + 20000000ull;
     d.deferBackendFlip(&rI6, 0, true);
     assert(d.backendFlipSince == 1000ull);
@@ -2167,15 +2209,15 @@ static void testRound9Regressions() {
     assert(__atomic_load_n(&gRetiringKeyCount, __ATOMIC_ACQUIRE) == 0);
     assert(!native_dpu_scanout_busy(0x65000000ull));
 
-    // R9-I5: Copy-fallback enforces expired reslotBudgetSince and retirement clears reslotBudgetRequest
+    // R9-I5: Copy-fallback enforces request deadline and retirement clears it
     resetEnv(d, false);
     d.directOn = false; d.directBoot = true;
     OriginalLegacySwapRequest rI5; setupSwap(rI5, &gSurf, 905);
     d.queue = {&rI5}; d.validate(&rI5);
-    d.reslotBudgetRequest = &rI5; d.reslotBudgetSince = gNow;
+    d.reslotSince(&rI5, gNow);
     gNow += 60000000ull; // expired before copy fallback!
     d.kickSwapQueue();
-    assert(gCopyCalls == 0 && d.reslotBudgetRequest == nullptr && gCompleted.size() == 1 && gCompleted[0] == &rI5 && gCompletedTimes[0] == 0);
+    assert(gCopyCalls == 0 && !d.reslotSince(&rI5) && gCompleted.size() == 1 && gCompleted[0] == &rI5 && gCompletedTimes[0] == 0);
 
     std::puts("PASS Round 9 regressions (B1-B3, I1-I6, I8, M1-M2)");
 }
@@ -2277,14 +2319,14 @@ static void testRound10Regressions() {
     assert(native_dpu_scanout_busy(0x72000000ull));  // A still protected!
     assert(!native_dpu_scanout_busy(0x73000000ull)); // B's speculative key cleaned up!
 
-    // R10-I3: Expired reslotBudgetSince is enforced BEFORE gpuWrote() (zero gpuWroteCalls)
+    // R10-I3: Expired request deadline is enforced BEFORE gpuWrote() (zero gpuWroteCalls)
     resetEnv(d, true);
     OriginalLegacySwapRequest rI3; setupSwap(rI3, &gSurf, 1003);
     d.queue = {&rI3}; d.validate(&rI3);
-    d.reslotBudgetRequest = &rI3; d.reslotBudgetSince = gNow;
+    d.reslotSince(&rI3, gNow);
     gNow += 60000000ull;
     d.kickSwapQueue();
-    assert(d.gpuWroteCalls == 0 && d.reslotBudgetRequest == nullptr && gCompleted.size() == 1 && gCompletedTimes[0] == 0);
+    assert(d.gpuWroteCalls == 0 && !d.reslotSince(&rI3) && gCompleted.size() == 1 && gCompletedTimes[0] == 0);
 
     // R9-B3 + R10-I7: Full-screen BGRA CPU copy with gpuBypassNext=true resolves DirectSlot and consults backend fence
     resetEnv(d, true);
@@ -2724,11 +2766,14 @@ static void testRawFlipDuringRetirement() {
     OriginalLegacySwapRequest r; setupSwap(r, &gSurf);
     b.queue = {&r}; b.validate(&r);
     assert(b.gpuWrote(&r, &b.directSlots[1], nullptr));
-    assert(b.flip(0x20000000, 400, &b.directSlots[1], &r) == Display::FlipOutcome::Submitted);
-    assert(b.regs[Display::kCtlFlush / 4] == 3 && !b.latchUsedBackend);
+    assert(gRoutingDetached && !gB.presentCalls);
+    b.directBoot = true;
+    assert(!b.bootScanoutCurrent());
+    assert(b.flip(0x20000000, 400, &b.directSlots[1], &r) != Display::FlipOutcome::Submitted);
+    assert(!b.regs[Display::kCtlFlush / 4] && !b.latchUsedBackend);
     for (auto vig : Display::kVig)
-        assert(b.regs[(vig + 0x14) / 4] == 0x20000000 && b.regs[(vig + 0x24) / 4] == 400);
-    std::puts("PASS raw slot and boot writes wait for the unpublished backend to finish draining");
+        assert(!b.regs[(vig + 0x14) / 4] && !b.regs[(vig + 0x24) / 4]);
+    std::puts("PASS R2-M3 idle backend retirement detaches firmware routing and blocks raw slots and GOP");
 }
 
 static void testDirectProducerReplacement() {
@@ -2779,7 +2824,10 @@ static void testDirectProducerReplacement() {
         gRetired = 22;
         d.fenceTick();
         if (copy) {
-            assert(gCopyCalls == 1 && !gB2.presentCalls);
+            assert(gB2.presentCalls == 1 && d.backendBootConfirmPending && !gCopyCalls);
+            gB2.latched = true;
+            d.latchTick();
+            assert(gCopyCalls == 1 && d.bootScanoutCurrent());
         } else {
             assert(d.latchRequest == &r && d.latchUsedBackend && gB2.presentCalls == 1);
             gB2.latched = true;
@@ -2890,9 +2938,10 @@ static void testProducerRetirement(bool inQuery) {
     std::puts(inQuery ? "PASS producer retirement inside query" : "PASS producer retirement before raw MMIO");
 }
 
-static void testRetirementDuringValidation() {
+static void testRetirementDuringValidation(bool detaches) {
     Display d;
     resetEnv(d, false);
+    if (!detaches) gOps.stop = nullptr;
     gOps.canScanout = [](void *, const native_dpu::LayerDesc *, uint32_t) {
         blockCallback(); return true;
     };
@@ -2911,11 +2960,19 @@ static void testRetirementDuringValidation() {
     assert(d.backendFlipDeferred && d.lastFlipContended && !d.backendOwned && !gB.presentCalls);
     assert(!gPendingSubmitSlotMask && gActivation.state == ActivationState::Empty);
     gNow += 500000; d.latchTick();
-    assert(d.latchRequest == &r && !d.latchUsedBackend && d.regs[Display::kCtlFlush / 4] == 3);
-    d.regs[Display::kCtlFlush / 4] = 0; d.latchTick();
-    assert(gCompleted.size() == 1 && gCompletedTimes[0] && !d.backendOwned);
+    assert(gRoutingDetached == detaches);
+    if (detaches) {
+        assert(!d.latchRequest && !d.regs[Display::kCtlFlush / 4]);
+        gNow += 50000000; d.latchTick();
+        assert(gCompleted.size() == 1 && !gCompletedTimes[0]);
+    } else {
+        assert(d.latchRequest == &r && !d.latchUsedBackend && d.regs[Display::kCtlFlush / 4] == 3);
+        d.regs[Display::kCtlFlush / 4] = 0; d.latchTick();
+        assert(gCompleted.size() == 1 && gCompletedTimes[0] && !d.backendOwned);
+    }
     gMem.complete(); gMem.release(); gSurf.release();
-    std::puts("PASS retirement during canScanout leaves raw submission available");
+    std::puts(detaches ? "PASS R2-M3 stop during canScanout blocks detached routing" :
+                         "PASS retirement without stop during canScanout leaves raw submission available");
 }
 
 static void testRoutingAfterStop(bool blank) {
@@ -3146,14 +3203,22 @@ static void testScaledProviderAtWake(bool queryOnly) {
     };
     OriginalLegacySwapRequest r; setupSwap(r, &gSurf, 819, false);
     d.queue = {&r}; d.validate(&r); d.kickSwapQueue();
+    if (!queryOnly) {
+        assert(gRoutingDetached && d.pendingQueueKick && !gB2.presentCalls && !gCopyCalls);
+        d.latchTick();
+    }
     assert(!duringWake && gB.fenceQueryCalls == 1 && gB2.fenceQueryCalls == 1);
     assert(d.fenceFor == &r && d.fenceTarget == 12 && gLastFence.first == gMem.physical && !gLastFence.iova);
     assert(d.fenceUsedBackend && d.fenceBackendGen == gDpuBackendGen);
     assert(!gCopyCalls && !gMem.reads && gCompleted.empty() && !gBootWriter);
     assert(!gRelbufNotifyCalls && !gSwapInfoDispatchCalls);
     gRetired = 12; d.fenceTick();
+    if (!queryOnly) {
+        assert(d.backendBootConfirmPending && d.bootPreFilledBlack && !gCopyCalls);
+        gB2.latched = true; d.latchTick();
+    }
     assert(gCopyCalls == 1 && gCompleted.size() == 1 && gCompletedTimes[0]);
-    assert(!d.fenceFor && !gB2.presentCalls && gB2.startCalls == unsigned(!queryOnly));
+    assert(!d.fenceFor && gB2.presentCalls == unsigned(!queryOnly) && gB2.startCalls == unsigned(!queryOnly));
     native_dpu_unregister_backend(&gOps2);
     std::puts(queryOnly ? "PASS scaled wake rechecks query-only replacement" : "PASS scaled wake rechecks started replacement");
 }
@@ -3648,7 +3713,7 @@ static void testDisplacedMapping(bool backend) {
     std::printf("PASS displaced %s mapping retries without acquiring backend ownership\n", backend ? "backend" : "raw");
 }
 
-static void testExhaustedRetiringSlots(bool backend) {
+static void testExhaustedRetiringSlots(bool backend, bool v2Only = false) {
     Display previous[4], fresh;
     resetEnv(previous[0], false);
     uint64_t pages[8192] = {};
@@ -3675,6 +3740,15 @@ static void testExhaustedRetiringSlots(bool backend) {
             assert(count == 1 && (layers[0].iova == Display::kBootIova) == (gB.presentCalls == 0));
             return bkPresent(ctx, layers, count, fast, hint);
         };
+        if (v2Only) {
+            gOps.abiVersion = native_dpu::kBackendAbiVersionV2;
+            gOps.present = nullptr;
+            gOps.presentWithBackground = [](void *ctx, const native_dpu::LayerDesc *layers, uint32_t count,
+                                           uint32_t, bool fast, uint64_t *hint) {
+                assert(count == 1 && (layers[0].iova == Display::kBootIova) == (gB.presentCalls == 0));
+                return bkPresent(ctx, layers, count, fast, hint);
+            };
+        }
         assert(native_dpu_register_backend(&gOps) == 0);
     }
     startDisplay(fresh, pages, fresh.regs);
@@ -3730,15 +3804,25 @@ static void testRetiringSlotMapping() {
     assert(mappedSlots.size() == 2 && mappedSlots.back() != unsigned(live));
     assert(b.latchRequest == &r && b.pendingSlot == int(mappedSlots.back()));
     assert(native_dpu_scanout_busy(oldMem.physical));
+    assert(gScanoutSlots[live] == oldMem.physical);
+    // Completion runs outside the ownership lock. A simultaneous map must
+    // see no retired anchor and keep its own anchor across old completion.
+    Display c;
+    c.shownSlot = -1; c.directPages = pages;
+    oldMem.onComplete = [&] {
+        assert(!gScanoutSlots[live] && !gMappedSlotOwner[live] && !gProtectedSlotAnchor[live]);
+        std::thread map([&] { assert(c.directSlot(&nextSurface, &nextMem) == live); });
+        map.join();
+    };
     b.regs[Display::kCtlFlush / 4] = 0;
     b.latchTick();
     assert(!b.latchRequest && !native_dpu_scanout_busy(oldMem.physical));
-    assert(b.directSlot(&nextSurface, &nextMem) == live);
+    assert(gScanoutSlots[live] == nextMem.physical && gMappedSlotOwner[live] == c.displayId);
     assert(mappedSlots.size() == 3 && mappedSlots.back() == unsigned(live));
     assert(!oldMem.wires);
     gMem.complete(); gMem.release(); gSurf.release();
     nextMem.complete(); nextMem.release(); nextSurface.release();
-    std::puts("PASS retiring scanout keeps its shared SMMU slot until a replacement latches");
+    std::puts("PASS R2-m2 retired anchor cleared before completion, concurrent successor anchor preserved");
 }
 
 static void testSlotClaimDuringPrepare() {
@@ -3914,7 +3998,7 @@ static void testAbsoluteDeadlines() {
     setupSwap(r, &gSurf);
     d.failSecondDirectSlot = true; d.directSlotCalls = 1;
     d.queue = {&r}; d.validate(&r);
-    d.reslotBudgetRequest = &r; d.reslotBudgetSince = gNow;
+    d.reslotSince(&r, gNow);
     gNow += 49000000; d.kickSwapQueue();
     assert(gB.canCalls == 1 && !gB.presentCalls && !gCopyCalls && !d.backendFlipDeferred);
     assert(gCompleted.size() == 1 && gCompletedTimes[0] == 0);
@@ -3924,7 +4008,7 @@ static void testAbsoluteDeadlines() {
     resetEnv(d);
     setupSwap(r, &gSurf);
     d.queue = {&r}; d.validate(&r);
-    d.reslotBudgetRequest = &r; d.reslotBudgetSince = gNow;
+    d.reslotSince(&r, gNow);
     gIssued = 35; gRetired = 30;
     d.kickSwapQueue();
     assert(d.fenceCaptured && d.fenceTarget == 35);
@@ -3932,7 +4016,7 @@ static void testAbsoluteDeadlines() {
     d.fenceTick();
     assert(d.pendingQueueKick && !d.transferred && d.timer.lastUs == 10000);
     gNow += 50000000; d.latchTick();
-    assert(!d.pendingQueueKick && !d.fenceCaptured && !d.reslotBudgetRequest && !d.fenceFor);
+    assert(!d.pendingQueueKick && !d.fenceCaptured && !d.reslotSince(&r) && !d.fenceFor);
     assert(gCompleted.size() == 1 && gCompletedTimes[0] == 0);
     __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
     setupSwap(r, &gSurf, 502);
@@ -3991,6 +4075,133 @@ static void testMappedUbwcSubmission() {
     std::puts("PASS mapped UBWC identity, decoder loss after layout validation, missing companion matcher");
 }
 
+static void testDirectRestart() {
+    Display d;
+    resetEnv(d, false);
+    d.latchTimer = nullptr;
+    d.mdp = nullptr;
+    regsMap.va = reinterpret_cast<uint8_t *>(d.regs);
+    Timer timers[2];
+    for (auto &timer : timers) {
+        Timer::next = &timer;
+        d.startDirect();
+        auto *pages = d.directPages;
+        assert(pages && d.directPagesCap == 8192 && d.mdp == d.regs);
+        assert(regsMap.refs == 2 && d.loop.adds == 1);
+        d.startDirect();
+        assert(d.directPages == pages && d.loop.adds == 1 && regsMap.refs == 2);
+        d.shutdownDirect();
+        assert(!d.mdpMap && !d.mdp && !d.directPages && !d.directPagesCap && !d.latchTimer);
+        assert(!allocatedBytes && !d.loop.adds && regsMap.refs == 1 && !timer.refs);
+    }
+    Timer::next = nullptr;
+    d.startDirect(); // timer allocation failed
+    assert(!d.mdpMap && !d.directPages && !allocatedBytes && regsMap.refs == 1);
+    d.releaseDirectResources();
+    std::puts("PASS R2-m1 direct map and page buffer release, restart and allocation rollback");
+}
+
+static void testDeferredPoolPromotion() {
+    for (unsigned point = 0; point < 3; ++point) {
+        const bool atWake = point != 0;
+        Display d;
+        resetEnv(d, true, false);
+        Display::MultiLayerState layers;
+        layers.slotMask = 1u << 8;
+        d.promoteOnStart = &layers;
+        d.backendStartDeferred = true;
+        d.directPagesCap = native_dpu::kMaxSlotPages;
+        std::vector<uint64_t> pages(d.directPagesCap);
+        d.directPages = pages.data();
+        if (atWake) {
+            d.displayAwakeConfirmed = false;
+            __atomic_store_n(&gTestMmioReady, 0u, __ATOMIC_RELEASE);
+            gWakeSetsMmioReady = true;
+        }
+        if (point == 2) {
+            // Wake with no provider. A deferred activation becomes eligible
+            // in flip() after the legacy frame has already been taken.
+            duringWake = [] { native_dpu_unregister_backend(&gOps); };
+            beforeFlip = [&] {
+                assert(native_dpu_register_backend(&gOps2) == 0);
+                d.backendStartDeferred = true;
+            };
+        }
+        OriginalLegacySwapRequest r; setupSwap(r, &gSurf);
+        d.queue = {&r}; d.validate(&r); d.kickSwapQueue();
+        beforeFlip = nullptr;
+        assert(d.ml == &layers && d.promotedKicks == 1 && d.directSlotCalls == unsigned(atWake));
+        assert(!gB.presentCalls && !d.latchRequest && !gCopyCalls && gCompleted.empty());
+        assert(d.mapDirectSlot(&gSurf, &gMem) == 8 && layers.slots[8].memory == &gMem);
+        for (auto &slot : d.directSlots) if (slot.surface)
+            slot.backing().release();
+        layers.slots[8].backing().release();
+        assert(!gMem.wires);
+        native_dpu_unregister_backend(point == 2 ? &gOps2 : &gOps);
+    }
+    std::puts("PASS R2-M1 deferred startup redispatches through the high-slot pool before any legacy reslot");
+}
+
+static void testLegacyPreemptionBudget() {
+    Display d;
+    resetEnv(d);
+    OriginalLegacySwapRequest desktop, cursor;
+    setupSwap(desktop, &gSurf, 901); setupSwap(cursor, &gSurf, 902);
+    d.queue = {&desktop}; d.validate(&desktop);
+    gB.unlatched = true;
+    d.kickSwapQueue();
+    const auto start = d.reslotSince(&desktop);
+    assert(d.backendFlipDeferred && start == gNow);
+    gNow += 49000000;
+    d.queue.insert(d.queue.begin(), &cursor);
+    d.validate(&cursor);
+    d.latchTick();
+    assert(d.backendFlipRequest == &cursor && d.reslotSince(&cursor) == gNow);
+    assert(d.isValidated(&desktop) && d.reslotSince(&desktop) == start);
+    gB.unlatched = false;
+    d.latchTick();
+    assert(d.latchRequest == &cursor);
+    gNow += 1000000;
+    gB.latched = true;
+    d.latchTick();
+    assert(gCompleted.size() == 2 && gCompleted[0] == &cursor && gCompletedTimes[0]);
+    assert(gCompleted[1] == &desktop && !gCompletedTimes[1] && !d.reslotSince(&desktop));
+    std::puts("PASS R2-M7 deferred legacy preemption preserves the first deadline");
+}
+
+static void testStickyLayerFences() {
+    Display d;
+    resetEnv(d, false);
+    Display::MultiLayerState layers;
+    d.ml = &layers;
+    legacyHook = nullptr;
+    assert(!surfHook && !bothHook && !detailHook && !legacyHook);
+    OriginalLegacySwapRequest r; setupSwap(r, &gSurf);
+    int slots[2] = {0, 1};
+    for (int k : slots) {
+        layers.slots[k].physical = gMem.physical + k * 4096u;
+        layers.slots[k].pages = 1;
+    }
+    assert(d.gpuWroteLayers(&r, slots, 2));
+    assert(native_dpu_register_backend(&gOps) == 0);
+    d.refreshFrameBackend();
+    gIssued = 15; gRetired = 14;
+    assert(!d.gpuWroteLayers(&r, slots, 2) && d.fenceCaptured && d.fenceTarget == 15);
+    gOps2.querySurfaceFences = nullptr;
+    assert(native_dpu_register_backend(&gOps2) == 0);
+    d.refreshFrameBackend();
+    assert(gBackendFenceRequired && !d.gpuWroteLayers(&r, slots, 2));
+    assert(!d.fenceCaptured && d.fenceFor == &r && d.fenceTimer->lastUs == 500 && !gB2.presentCalls);
+    assert(native_dpu_register_backend(&gOps) == 0);
+    d.refreshFrameBackend();
+    gIssued = 24; gRetired = 15;
+    assert(!d.gpuWroteLayers(&r, slots, 2) && d.fenceTarget == 24);
+    gRetired = 24;
+    assert(d.gpuWroteLayers(&r, slots, 2));
+    native_dpu_unregister_backend(&gOps);
+    std::puts("PASS R2-M9 sticky fence requirement survives unfenced replacement and recaptures on return");
+}
+
 static void testDelayedVblank() {
     IOInterruptEventSource first, replacement;
     const uint64_t a = installVblank(&first);
@@ -4023,7 +4234,8 @@ __attribute__((noinline)) static void testDisplayHandoffs() {
     testCopyOnlyAfterProgrammedStop();
     testRawFirstProviderAtWake();
     testGpuBootWriter();
-    testRetirementDuringValidation();
+    testRetirementDuringValidation(false);
+    testRetirementDuringValidation(true);
     testNonOwnerTeardown(true, true);
     for (bool mode : {false, true}) {
         testGpuMappingWithdrawal(mode);
@@ -4161,12 +4373,12 @@ __attribute__((noinline)) static void testFlipRegressions() {
         resetEnv(d, true);
         OriginalLegacySwapRequest rReslot; setupSwap(rReslot, &gSurf, 1203);
         d.queue = {&rReslot}; d.validate(&rReslot);
-        d.reslotBudgetRequest = &rReslot; d.reslotBudgetSince = gNow;
+        d.reslotSince(&rReslot, gNow);
         d.fenceFor = &rReslot; d.fenceTarget = 42; d.fenceCaptured = true; d.fenceMemory = &gMem;
         gNow += 60000000ull; // cross 50 ms deadline while fencing after reslot!
         d.kickSwapQueue();
         assert(d.fenceFor == nullptr && d.fenceTarget == 0 && !d.fenceCaptured && d.fenceMemory == nullptr);
-        assert(d.reslotBudgetRequest == nullptr && gCompleted.size() == 1 && gCompletedTimes[0] == 0);
+        assert(!d.reslotSince(&rReslot) && gCompleted.size() == 1 && gCompletedTimes[0] == 0);
 
         // R12-B5: Ordinary full-screen BGRA with directSlot()==-1 AND ordinary full-screen half-float
         // both fence cpuSource=memory before CPU copy!
@@ -4243,6 +4455,11 @@ __attribute__((noinline)) static void testFlipRegressions() {
     }
 }
 int main() {
+    testExhaustedRetiringSlots(true, true);
+    testDirectRestart();
+    testDeferredPoolPromotion();
+    testLegacyPreemptionBudget();
+    testStickyLayerFences();
     testLayerCapabilityPin();
     testMappingAndWriterExclusion();
     testDisplayHandoffs();

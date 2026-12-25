@@ -31,8 +31,9 @@ if 'if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();' in
     raise SystemExit('FAIL: NativeLegacyDisplay.cpp ignores sheng_display_standby_wait_awake return value')
 for site in ('    void flipStagedNow() {', '            d->disarmFenceWatch();\n            const uint32_t beforeBoot=d->scanoutSlotMask();\n            d->mlReleaseReservations();\n            if(!d->panelPowerOff && !d->standbyRequested && d->displayMmioReady())d->directToBoot(nullptr,BootCaller::Teardown);',
              '                if(!waitDisplayAwake()) {\n                    stat(8);note(8,-1,request);\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                const BootTransition bt=directToBoot(request,BootCaller::Blank);',
-             '                if(!waitDisplayAwake()) {\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                if(backendStartDeferred && displayMmioReady() &&\n                   ensureBackendStarted()==BackendStartStatus::Active && !directSlots[slot].ubwc.active) {',
-             '        if(!waitDisplayAwake()) {\n            failUnshownSwap(request,false);\n            return;\n        }\n        if(reslotBudgetExpired(request)){failUnshownSwap(request,canTimerKickNow());return;}\n        const BootTransition bt=directToBoot(request,BootCaller::Copy);'):
+             '                if(!waitDisplayAwake()) {\n                    failUnshownSwap(request,false);\n                    return;\n                }\n                if(backendStartDeferred && displayMmioReady() &&\n                   ensureBackendStarted()==BackendStartStatus::Active) {\n                    if(ml){releaseFenceForRequest(request);kickSwapQueue();return;}',
+             '        if(!waitDisplayAwake()) {\n            failUnshownSwap(request,false);\n            return;\n        }\n        if(reslotBudgetExpired(request)){failUnshownSwap(request,canTimerKickNow());return;}',
+             '        if(directOn && !bootPreFilledBlack && !bootScanoutCurrent()) {\n            parkPendingKickIfWork();\n            return;\n        }\n        const BootTransition bt=directToBoot(request,BootCaller::Copy);'):
     if site not in text:
         raise SystemExit(f'FAIL: missing guarded DPU MMIO site: {site!r}')
 
@@ -255,11 +256,15 @@ struct Display {
     IOMemoryMap *bootMapping = nullptr;
     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
     bool primary = true, logicalPM = true, transferred = false, gpuRetired = false;
-    const OriginalLegacySwapRequest *gpuBypassRequest = nullptr, *reslotBudgetRequest = nullptr;
-    void clearReslotBudget(const OriginalLegacySwapRequest *r) { if (r && reslotBudgetRequest == r) { reslotBudgetRequest = nullptr; reslotBudgetSince = 0; } }
-    bool reslotBudgetExpired(const OriginalLegacySwapRequest *r) const { if (!r || reslotBudgetRequest != r || !reslotBudgetSince) return false; uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - reslotBudgetSince, &ns); return ns >= kBackendFlipRetryNs; }
+    const OriginalLegacySwapRequest *gpuBypassRequest = nullptr;
+    void releaseFenceForRequest(const OriginalLegacySwapRequest *) {}
+    uint64_t reslotSince(const OriginalLegacySwapRequest *r) const {
+        for (unsigned i = 0; i < 8; ++i) if (r && validated[i] == r) return validatedRetrySince[i];
+        return 0;
+    }
+''' + extract_method('    bool reslotBudgetExpired(', '    const NativeDpuBackendOps *backendStartedOps') + r'''
     bool gpuBypassNext = false;
-    uint64_t reslotBudgetSince = 0;
+    uint64_t validatedRetrySince[8] = {};
     bool timedKickDeferred = false;
     bool directOn = true, directBoot = false, gopDirectPipeline = true, phase1 = false;
     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
