@@ -1251,7 +1251,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint64_t ubwcCaps;
         bool fp16Enabled;
         bool tenBitEnabled;
+        struct SlotAnchor {
+            const OSObject *surface;
+            const IOMemoryDescriptor *memory;
+            uint64_t anchorPhysical;
+        };
         DirectSlot slots[kMaxSlots];
+        SlotAnchor slotAnchors[kMaxSlots];
         int shownSlots[native_dpu::kMaxLayers];
         int pendingSlots[native_dpu::kMaxLayers];
         int stagedSlots[native_dpu::kMaxLayers];
@@ -1292,6 +1298,42 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void mlUnlock(IOInterruptState st) const {
         if(ml && ml->planLock)IOSimpleLockUnlockEnableInterrupt(ml->planLock,st);
     }
+    void mlSetSlotAnchor(unsigned slot,const OSObject *surface,const IOMemoryDescriptor *memory,uint64_t anchorPa) {
+        if(!ml || slot>=MultiLayerState::kMaxSlots)return;
+        const IOInterruptState st=mlLock();
+        ml->slotAnchors[slot]={surface,memory,anchorPa};
+        for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
+            if(k!=slot && ml->slotAnchors[k].surface==surface && ml->slotAnchors[k].memory==memory) {
+                ml->slotAnchors[k].anchorPhysical=anchorPa;
+            }
+        }
+        mlUnlock(st);
+    }
+    void mlClearSlotAnchor(unsigned slot) {
+        if(!ml || slot>=MultiLayerState::kMaxSlots)return;
+        const IOInterruptState st=mlLock();
+        ml->slotAnchors[slot]={};
+        mlUnlock(st);
+    }
+    void mlClearAllSlotAnchors() {
+        if(!ml)return;
+        const IOInterruptState st=mlLock();
+        for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k)ml->slotAnchors[k]={};
+        mlUnlock(st);
+    }
+    uint64_t mlLookupSlotAnchor(const OSObject *surface,const IOMemoryDescriptor *memory) const {
+        if(!ml || !surface || !memory)return 0u;
+        const IOInterruptState st=mlLock();
+        uint64_t anchor=0u;
+        for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
+            if(ml->slotAnchors[k].surface==surface && ml->slotAnchors[k].memory==memory) {
+                anchor=ml->slotAnchors[k].anchorPhysical;
+                break;
+            }
+        }
+        mlUnlock(st);
+        return anchor;
+    }
     bool mlIsLiveRequest(const OriginalLegacySwapRequest *r) const {
         return r && (r==latchRequest || r==fenceFor || r==gpuRequest || r==stagedRequest ||
                      (ml && r==ml->activeRequest) || r==pendingSwapRequest());
@@ -1316,9 +1358,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void mlRemoveValidated(const OriginalLegacySwapRequest *request,bool speculativeOnly=false) {
         if(!ml || !request)return;
         const IOInterruptState st=mlLock();
+        bool removed=false;
         for(auto &plan:ml->plans) {
-            if(plan.valid && plan.request==request && !(speculativeOnly && plan.hasRetryState()))plan={};
+            if(plan.valid && plan.request==request && !(speculativeOnly && plan.hasRetryState())){plan={};removed=true;}
         }
+        if(removed && directBoot)mlSyncValidatedStateLocked();
         mlUnlock(st);
     }
     unsigned mlValidatedCount() const {
@@ -1452,13 +1496,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mlUnlock(st);
         return found;
     }
-    void mlSyncValidatedState() {
-        if(!ml)return;
-        const IOInterruptState st=mlLock();
+    void mlSyncValidatedStateLocked() {
         for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->curLayerState[l];
         ml->valBackground=ml->curBackground;
-        // Replay any remaining queued plans in validation order so failed swaps never leave stale
-        // unlatched layer/UBWC state in valLayerState while later queued swaps remain valid.
+        // Replay any remaining queued plans in validation order so failed/pruned/fallback swaps never
+        // leave stale unlatched layer/UBWC state in valLayerState while later queued swaps remain valid.
         uint64_t lastSeq=0u;
         for(unsigned step=0;step<MultiLayerState::kPlanSlots;++step) {
             int best=-1;
@@ -1473,6 +1515,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             mlApplyPlanToValStateLocked(ml->plans[best],true);
             lastSeq=bestSeq;
         }
+    }
+    void mlSyncValidatedState() {
+        if(!ml)return;
+        const IOInterruptState st=mlLock();
+        mlSyncValidatedStateLocked();
         mlUnlock(st);
     }
     bool mlIsQueuedSwap(const OriginalLegacySwapRequest *r) const {
@@ -1513,20 +1560,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!ml)return;
         const uint64_t now=nowUs();
         const IOInterruptState st=mlLock();
+        bool pruned=false;
         // Retry state belongs only to a queued or activated swap. A saved
         // address is a comparison key, never a node to follow after a drop.
         for(auto &plan:ml->plans) {
             if(!plan.valid)continue;
             if(plan.hasRetryState()) {
-                if(!familyOwnsDeferredSwap(plan.request))plan={};
+                if(!familyOwnsDeferredSwap(plan.request)){plan={};pruned=true;}
                 continue;
             }
             if(!plan.validatedAtUs || now<=plan.validatedAtUs+20000ull)continue;
-            if(!mlIsLiveRequest(plan.request) && !mlIsQueuedSwap(plan.request))plan={};
+            if(!mlIsLiveRequest(plan.request) && !mlIsQueuedSwap(plan.request)){plan={};pruned=true;}
         }
         // A promoted display can still have a legacy deadline to import.
         for(unsigned i=0;i<8;++i)
             if(validatedRetrySince[i] && !familyOwnsDeferredSwap(validated[i]))validatedRetrySince[i]=0;
+        if(pruned)mlSyncValidatedStateLocked();
         mlUnlock(st);
     }
     void mlReleaseReservations(bool notifyBackend=true) {
@@ -2630,7 +2679,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                         __atomic_store_n(&ml->requiredUpdates,required,__ATOMIC_RELEASE);
                     } else if(!ml->recoveryNeedsFullFrame)__atomic_store_n(&ml->requiredUpdates,0u,__ATOMIC_RELEASE);
                     resetMultiLayerStateFields();
-                    if(mlValidatedCount()==0u)mlSyncValidatedState();
+                    mlSyncValidatedState();
                 }
             } else if(ml) {
                 for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
@@ -3487,6 +3536,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(pick<0)return retiringBlocks?kRetiringSlotsFull:-1;
         DirectSlot &slot=pool[pick];
         if(slot.surface) {
+            if(ml)mlClearSlotAnchor(unsigned(pick));
             withdrawSlotAnchor(displayId,unsigned(pick),slot.anchorPhysical);
             slot.backing().release();
             slot={};
@@ -3557,6 +3607,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t lastPa=count?directPages[count-1]:0;
         const bool verifiedMapping=backendActive && !companionFailed && (isVideo || ubwc.active || companionAbsentVerified);
         slot={surface,memory,compMem,iova,count,directClock,firstPa,midPa,lastPa,anchorPa,++directMapGen,verifiedMapping?backendStartedGen:0ull,verifiedMapping?backendActivationSeq:0ull,ubwc,ml && compMem};
+        if(ml && anchorPa && !(anchorPa&0xfff))mlSetSlotAnchor(unsigned(pick),surface,memory,anchorPa);
         publishSlotAnchor(displayId,unsigned(pick),anchorPa);
         native_legacy_direct[1]=native_legacy_direct[1]+1;
         return pick;
@@ -4905,6 +4956,7 @@ public:
                 if(!s.surface)continue;
                 withdrawSlotAnchor(d->displayId,k,s.anchorPhysical);
                 if(d->ml) {
+                    d->mlClearSlotAnchor(k);
                     s.backing().release();
                     s={};
                 }
@@ -6434,17 +6486,22 @@ public:
                             }
                             // Match directSlot()/kickOnceMultiLayer() UBWC resolution without allocating slots or touching HW:
                             // query registered UBWC metadata so dry[l].ubwc/stride/mrEligible and hard-reject checks match 1:1.
+                            // Reuse ml->slotAnchors[] (1:1 lifetime with retained ml->slots[]) so steady-state 120 Hz swaps on
+                            // companion-UBWC surfaces avoid 0->1->0 VM UPL prepare()/complete() churn while still observing live UBWC changes.
                             native_dpu::UbwcInfo ubwc={};
                             if(backendActive && &native_dpu_ubwc_ready && native_dpu_ubwc_ready() &&
                                &native_dpu_retain_ubwc_companion && &native_dpu_query_ubwc_surface) {
-                                if(memory->prepare()!=kIOReturnSuccess) {
-                                    reason=4;layersOk=false;
-                                    if(recordRejects)native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
-                                    break;
+                                addr64_t anchorPa=mlLookupSlotAnchor(surf,memory);
+                                if(!anchorPa) {
+                                    if(memory->prepare()!=kIOReturnSuccess) {
+                                        reason=4;layersOk=false;
+                                        if(recordRejects)native_legacy_surface_rejected(surfW,surfH,format,planes,stride,alloc,memory->getLength());
+                                        break;
+                                    }
+                                    IOByteCount seg0Len=0;
+                                    anchorPa=memory->getPhysicalSegment(0,&seg0Len,kIOMemoryMapperNone);
+                                    memory->complete();
                                 }
-                                IOByteCount seg0Len=0;
-                                const addr64_t anchorPa=memory->getPhysicalSegment(0,&seg0Len,kIOMemoryMapperNone);
-                                memory->complete();
                                 if(anchorPa && !(anchorPa&0xfff)) {
                                     uint32_t uTotal=0,uOff=0,uPitch=0,uFlag=0;
                                     if(native_dpu_query_ubwc_surface(anchorPa,&uTotal,&uOff,&uPitch,&uFlag)) {

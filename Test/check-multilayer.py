@@ -194,10 +194,12 @@ struct IOMemoryDescriptor : OSObject {
     uint64_t basePa;
     uint64_t len;
     int prepared = 0;
+    unsigned prepareCount = 0;
+    unsigned completeCount = 0;
     IOMemoryDescriptor(uint64_t pa, uint64_t l) : OSObject("IOMemoryDescriptor"), basePa(pa), len(l) {}
     uint64_t getLength() const { return len; }
-    IOReturn prepare() { ++prepared; return kIOReturnSuccess; }
-    IOReturn complete() { assert(prepared > 0); --prepared; return kIOReturnSuccess; }
+    IOReturn prepare() { ++prepared; ++prepareCount; return kIOReturnSuccess; }
+    IOReturn complete() { assert(prepared > 0); --prepared; ++completeCount; return kIOReturnSuccess; }
     addr64_t getPhysicalSegment(IOByteCount off, IOByteCount *outLen, uint32_t) const {
         if (off >= len) { *outLen = 0; return 0; }
         *outLen = len - off;
@@ -1387,6 +1389,275 @@ int main() {
         d.mlSyncValidatedState();
     }
 
+    /* 7f. P1 #1 regression: steady-state 120 Hz swaps on cached companion-UBWC (and linear) surfaces
+           MUST perform 0 prepare()/complete() calls in validateSwapMultiLayer(), while still observing
+           live native_dpu_query_ubwc_surface() metadata updates and falling back cleanly on cache miss
+           or after slot eviction / stop(). */
+    {
+        IOMemoryDescriptor ubwcHotSrc(0xc8000000ULL, 256 * 256 * 4);
+        IOMemoryDescriptor ubwcHotComp(0xc9000000ULL, 4096 + 256 * 1280);
+        FakeSurface ubwcHotSurf(&ubwcHotSrc, 256, 256, 1024, 256 * 1024, 0x42475241U, 0);
+        gB.ubwcAnchor = 0xc8000000ULL;
+        gB.ubwcComp = &ubwcHotComp;
+        gB.ubwcTotal = 4096 + 256 * 1280;
+        gB.ubwcOff = 4096;
+        gB.ubwcPitch = 1280;
+        gB.ubwcFlag = 64;
+
+        uint32_t hSRects[4][4], hDRects[4][4];
+        std::memcpy(hSRects, sRects, sizeof(sRects));
+        std::memcpy(hDRects, dRects, sizeof(dRects));
+        hDRects[1][0] = 10; hDRects[1][1] = 20; hDRects[1][2] = 256; hDRects[1][3] = 256;
+
+        OSObject *hotSurfs[4] = {&sFull, &ubwcHotSurf, nullptr, nullptr};
+        auto reqHotFirst = makeMlReq(hotSurfs, hSRects, hDRects, 0x8000000fU, 0x8000000cU, 0xff000000U);
+
+        // First swap (cache miss before directSlot): exactly 1 prepare/complete on ubwcHotSrc, 0 leaked.
+        assert(ubwcHotSrc.prepareCount == 0u && ubwcHotSrc.completeCount == 0u);
+        assert(d.validateSwapMultiLayer(&reqHotFirst));
+        assert(ubwcHotSrc.prepareCount == 1u && ubwcHotSrc.completeCount == 1u && ubwcHotSrc.prepared == 0);
+        assert(gB.lastDryLayers[1].ubwc.active && gB.lastDryLayers[1].ubwc.pixelOffset == 4096u);
+        assert(gB.lastDryLayers[1].ubwc.pixelPitch == 1280u && gB.lastDryLayers[1].stride == 1280u);
+        assert(!gB.lastDryLayers[1].mrEligible);
+
+        // Kick + latch installs ubwcHotSurf into ml->slots[] + ml->slotAnchors[] (companion keeps ubwcHotSrc.prepared == 0!).
+        assert(d.kickOnceMultiLayer(&reqHotFirst));
+        gB.fc = 110; gB.ctlFlushReg = 0u; gNowUs += 1000;
+        d.latchTick();
+        assert(ubwcHotSrc.prepared == 0); // companion-UBWC unwired linear descriptor (wireCount == 0)!
+        assert(d.mlLookupSlotAnchor(&ubwcHotSurf, &ubwcHotSrc) == 0xc8000000ULL);
+        assert(d.mlLookupSlotAnchor(&sFull, &mFull) == 0xb0000000ULL);
+
+        // 10 steady-state repeated swaps on cached companion-UBWC + cached linear: ZERO prepare()/complete() churn!
+        const unsigned hotPrepSteady = ubwcHotSrc.prepareCount;
+        const unsigned hotCompSteady = ubwcHotSrc.completeCount;
+        const unsigned fullPrepSteady = mFull.prepareCount;
+        const unsigned fullCompSteady = mFull.completeCount;
+        for (unsigned frame = 0; frame < 10u; ++frame) {
+            auto reqSteady = makeMlReq(hotSurfs, hSRects, hDRects, 0x00000003U, 0x00000000U, 0);
+            assert(d.validateSwapMultiLayer(&reqSteady));
+            assert(gB.lastDryLayers[1].ubwc.active && gB.lastDryLayers[1].ubwc.pixelOffset == 4096u);
+            assert(gB.lastDryLayers[1].stride == 1280u && !gB.lastDryLayers[1].mrEligible);
+            assert(d.kickOnceMultiLayer(&reqSteady));
+            gB.fc = 111u + frame; gB.ctlFlushReg = 0u; gNowUs += 1000;
+            d.latchTick();
+        }
+        assert(ubwcHotSrc.prepareCount == hotPrepSteady && ubwcHotSrc.completeCount == hotCompSteady);
+        assert(mFull.prepareCount == fullPrepSteady && mFull.completeCount == fullCompSteady);
+        assert(ubwcHotSrc.prepared == 0);
+
+        // Live UBWC metadata update on cached surface: still 0 prepare()/complete(), immediately reflected in dry-run!
+        gB.ubwcOff = 8192;
+        gB.ubwcPitch = 1536;
+        gB.ubwcTotal = 8192 + 256 * 1536;
+        auto reqLiveMeta = makeMlReq(hotSurfs, hSRects, hDRects, 0x00000003U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqLiveMeta));
+        assert(ubwcHotSrc.prepareCount == hotPrepSteady && ubwcHotSrc.completeCount == hotCompSteady);
+        assert(gB.lastDryLayers[1].ubwc.active && gB.lastDryLayers[1].ubwc.pixelOffset == 8192u);
+        assert(gB.lastDryLayers[1].ubwc.pixelPitch == 1536u && gB.lastDryLayers[1].stride == 1536u);
+        d.removeValidated(&reqLiveMeta);
+        d.mlSyncValidatedState();
+
+        // Live UBWC metadata regression (invalid pitch 512 < 1024): rejected immediately with 0 prepare()/complete()!
+        gB.ubwcPitch = 512;
+        assert(!d.validateSwapMultiLayer(&reqLiveMeta));
+        assert(ubwcHotSrc.prepareCount == hotPrepSteady && ubwcHotSrc.completeCount == hotCompSteady);
+
+        // Live UBWC unregister on cached surface: immediately seen as linear (mrEligible=true) with 0 prepare()/complete()!
+        gB.ubwcAnchor = 0;
+        assert(d.validateSwapMultiLayer(&reqLiveMeta));
+        assert(ubwcHotSrc.prepareCount == hotPrepSteady && ubwcHotSrc.completeCount == hotCompSteady);
+        assert(!gB.lastDryLayers[1].ubwc.active && gB.lastDryLayers[1].mrEligible);
+        assert(gB.lastDryLayers[1].stride == 1024u);
+        d.removeValidated(&reqLiveMeta);
+        d.mlSyncValidatedState();
+
+        // Slot eviction clears ml->slotAnchors[]: unpin ubwcHotSurf, evict all 12 slots, migrate basePa -> clean miss!
+        OSObject *unpinSurfs[4] = {&sFull, nullptr, nullptr, nullptr};
+        auto reqUnpin = makeMlReq(unpinSurfs, hSRects, hDRects, 0x00000003U, 0x00000002U, 0);
+        assert(d.validateSwapMultiLayer(&reqUnpin));
+        assert(d.kickOnceMultiLayer(&reqUnpin));
+        gB.fc = 130; gB.ctlFlushReg = 0u; gNowUs += 1000;
+        d.latchTick();
+        // Also clear shownSlots[0] via directToBoot so all 12 slots can be evicted cleanly.
+        d.directToBoot();
+        std::vector<IOMemoryDescriptor *> evictMems;
+        std::vector<FakeSurface *> evictSurfs;
+        for (unsigned i = 0; i < 12u; ++i) {
+            auto *em = new IOMemoryDescriptor(0xd0000000ULL + i * 0x100000ULL, 64 * 4096);
+            auto *es = new FakeSurface(em, 256, 256, 1024, 256 * 1024, 0x42475241U, 0);
+            evictMems.push_back(em);
+            evictSurfs.push_back(es);
+            assert(d.directSlot(es, em, 256, 256, false) >= 0);
+        }
+        assert(d.mlLookupSlotAnchor(&ubwcHotSurf, &ubwcHotSrc) == 0u);
+        // Simulate page-0 migration after eviction: fallback prepare() MUST observe the new anchor PA!
+        ubwcHotSrc.basePa = 0xca000000ULL;
+        gB.ubwcAnchor = 0xca000000ULL;
+        gB.ubwcOff = 4096;
+        gB.ubwcPitch = 1280;
+        gB.ubwcTotal = 4096 + 256 * 1280;
+        const unsigned prepBeforeMiss = ubwcHotSrc.prepareCount;
+        const unsigned compBeforeMiss = ubwcHotSrc.completeCount;
+        auto reqAfterEvict = makeMlReq(hotSurfs, hSRects, hDRects, 0x8000000fU, 0x8000000cU, 0xff000000U);
+        assert(d.validateSwapMultiLayer(&reqAfterEvict));
+        assert(ubwcHotSrc.prepareCount == prepBeforeMiss + 1u);
+        assert(ubwcHotSrc.completeCount == compBeforeMiss + 1u);
+        assert(ubwcHotSrc.prepared == 0);
+        assert(gB.lastDryLayers[1].ubwc.active && gB.lastDryLayers[1].ubwc.pixelPitch == 1280u);
+        d.removeValidated(&reqAfterEvict);
+        d.mlSyncValidatedState();
+        // Verify mlClearAllSlotAnchors() (invoked in stop()) clears every anchor cleanly.
+        d.mlClearAllSlotAnchors();
+        assert(d.mlLookupSlotAnchor(evictSurfs[0], evictMems[0]) == 0u);
+        gB.ubwcAnchor = 0;
+        // Release eviction slots cleanly before freeing eviction descriptors/surfaces.
+        for (unsigned k = 0; k < 12u; ++k) {
+            if (state.slots[k].surface) {
+                if (state.slots[k].compMemory) { state.slots[k].compMemory->complete(); OSSafeReleaseNULL(state.slots[k].compMemory); }
+                else if (state.slots[k].memory) { state.slots[k].memory->complete(); }
+                OSSafeReleaseNULL(state.slots[k].memory);
+                OSSafeReleaseNULL(state.slots[k].surface);
+                state.slots[k] = {};
+            }
+        }
+        for (auto *es : evictSurfs) delete es;
+        for (auto *em : evictMems) delete em;
+    }
+
+    /* 7g. P1 #2 regression: mlPruneStaleValidated() and directToBoot() / single-layer GPU/CPU fallback
+           MUST resync valLayerState and valBackground cleanly across subsequent partial swaps. */
+    {
+        // Re-establish a clean 1-layer DPU baseline (layer 0 = sFull, bg = 0xff0a0b0c, directBoot = false).
+        uint32_t pSRects[4][4], pDRects[4][4];
+        std::memcpy(pSRects, sRects, sizeof(sRects));
+        std::memcpy(pDRects, dRects, sizeof(dRects));
+        pDRects[1][0] = 10; pDRects[1][1] = 20; pDRects[1][2] = 256; pDRects[1][3] = 256;
+        pDRects[2][0] = 333; pDRects[2][1] = 400; pDRects[2][2] = 256; pDRects[2][3] = 256;
+        OSObject *base1[4] = {&sFull, nullptr, nullptr, nullptr};
+        auto reqPBase = makeMlReq(base1, pSRects, pDRects, 0x8000000fU, 0x8000000eU, 0xff0a0b0cU);
+        assert(d.validateSwapMultiLayer(&reqPBase));
+        assert(d.kickOnceMultiLayer(&reqPBase));
+        gB.fc = 140; gB.ctlFlushReg = 0u; gNowUs += 1000;
+        d.latchTick();
+        assert(!d.directBoot);
+        assert(state.curLayerState[0].active && !state.curLayerState[1].active && !state.curLayerState[2].active);
+        assert(state.curBackground == 0xff0a0b0cU);
+
+        // Part A: mlPruneStaleValidated() drops abandoned UBWC layer-1 + background swap >20 ms old
+        //         while preserving a newer live queued swap on layer 2!
+        IOMemoryDescriptor pUbwcSrc(0xcc000000ULL, 256 * 256 * 4);
+        IOMemoryDescriptor pUbwcComp(0xcd000000ULL, 4096 + 256 * 1280);
+        FakeSurface pUbwcSurf(&pUbwcSrc, 256, 256, 1024, 256 * 1024, 0x42475241U, 0);
+        gB.ubwcAnchor = 0xcc000000ULL;
+        gB.ubwcComp = &pUbwcComp;
+        gB.ubwcTotal = 4096 + 256 * 1280;
+        gB.ubwcOff = 4096;
+        gB.ubwcPitch = 1280;
+        gB.ubwcFlag = 64;
+        OSObject *abandonedSurfs[4] = {nullptr, &pUbwcSurf, nullptr, nullptr};
+        auto reqAbandoned = makeMlReq(abandonedSurfs, pSRects, pDRects, 0x80000002U, 0x00000000U, 0xffdeadbeU);
+        assert(d.validateSwapMultiLayer(&reqAbandoned));
+        assert(state.valLayerState[1].active && state.valLayerState[1].ubwc.active);
+        assert(state.valBackground == 0xffdeadbeU);
+
+        // Queue a live swap updating ONLY layer 2 (inherits layer 1 from abandoned plan until pruned).
+        OSObject *queuedSurfs[4] = {nullptr, nullptr, surfs[2], nullptr};
+        auto reqQueued = makeMlReq(queuedSurfs, pSRects, pDRects, 0x00000004U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqQueued));
+        d.pendingReq = &reqQueued; // marks reqQueued as live/queued; reqAbandoned is neither live nor queued!
+        assert(d.mlValidatedCount() == 2u);
+        assert(state.valLayerState[1].active && state.valLayerState[2].active);
+
+        // Advance >20 ms and prune -> reqAbandoned deleted AND valLayerState resynced atomically!
+        gNowUs += 25000;
+        d.mlPruneStaleValidated();
+        assert(d.mlValidatedCount() == 1u && d.mlIsValidated(&reqQueued) && !d.mlIsValidated(&reqAbandoned));
+        assert(state.valLayerState[0].active);
+        assert(!state.valLayerState[1].active && !state.valLayerState[1].ubwc.active); // purged!
+        assert(state.valLayerState[2].active && state.valLayerState[2].geom.dx == 333u); // preserved!
+        assert(state.valBackground == 0xff0a0b0cU); // restored to curBackground!
+
+        // Subsequent partial swap updating ONLY layer 0 sees clean post-prune state (no phantom UBWC layer 1)!
+        OSObject *partial0[4] = {&sFullB, nullptr, nullptr, nullptr};
+        auto reqPartialPostPrune = makeMlReq(partial0, pSRects, pDRects, 0x00000001U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqPartialPostPrune));
+        assert(gB.lastDryLayers[0].active && !gB.lastDryLayers[1].active && gB.lastDryLayers[2].active);
+        d.pendingReq = nullptr;
+        d.removeValidated(&reqPartialPostPrune);
+        d.removeValidated(&reqQueued);
+        d.mlSyncValidatedState();
+        gB.ubwcAnchor = 0;
+
+        // Part B: directToBoot() alone zeroes both curLayerState and valLayerState / valBackground!
+        d.directToBoot();
+        assert(d.directBoot);
+        for (unsigned l = 0; l < 4u; ++l) {
+            assert(!state.curLayerState[l].active);
+            assert(!state.valLayerState[l].active);
+        }
+        assert(state.curBackground == 0u && state.valBackground == 0u);
+
+        // Part C: kickOnceMultiLayer() returning false (single-layer GPU/CPU fallback -> directToBoot() -> finishTransfer())
+        //         MUST leave valLayerState[0] inactive after retiring the fallback swap!
+        assert(d.validateSwapMultiLayer(&reqPBase));
+        assert(d.kickOnceMultiLayer(&reqPBase));
+        gB.fc = 141; gB.ctlFlushReg = 0u; gNowUs += 1000;
+        d.latchTick();
+        assert(!d.directBoot && state.curLayerState[0].active && state.valLayerState[0].active);
+
+        auto reqSingleFb = makeMlReq(base1, pSRects, pDRects, 0x8000000fU, 0x8000000eU, 0xff111111U);
+        assert(d.validateSwapMultiLayer(&reqSingleFb));
+        assert(state.valLayerState[0].active && state.valBackground == 0xff111111U);
+        gB.presentForceFail = true;
+        assert(!d.kickOnceMultiLayer(&reqSingleFb)); // returns false -> kickOnce() single-layer fallback!
+        gB.presentForceFail = false;
+        d.directToBoot();
+        d.finishTransfer(&reqSingleFb, false, mach_absolute_time());
+        assert(d.directBoot && d.mlValidatedCount() == 0u);
+        assert(!state.curLayerState[0].active && !state.valLayerState[0].active);
+        assert(state.curBackground == 0u && state.valBackground == 0u);
+
+        // Subsequent partial swap updating ONLY layer 1 MUST NOT see phantom layer 0 from reqSingleFb!
+        OSObject *partial1Only[4] = {nullptr, surfs[1], nullptr, nullptr};
+        auto reqPartialAfterFb = makeMlReq(partial1Only, pSRects, pDRects, 0x00000002U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqPartialAfterFb));
+        assert(!gB.lastDryLayers[0].active && gB.lastDryLayers[1].active);
+        d.removeValidated(&reqPartialAfterFb);
+
+        // Part D: Second consecutive single-layer fallback while directBoot is ALREADY true, with a queued
+        //         swap reqQueued2 behind it: retireSwap() (GPU early-retire path) purges reqFb2 from valLayerState[0]
+        //         while preserving reqQueued2's layer-1 update!
+        assert(d.directBoot);
+        auto reqFb2 = makeMlReq(base1, pSRects, pDRects, 0x00000001U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqFb2));
+        pDRects[1][0] = 77;
+        auto reqQueued2 = makeMlReq(partial1Only, pSRects, pDRects, 0x00000002U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqQueued2));
+        assert(state.valLayerState[0].active && state.valLayerState[1].active && state.valLayerState[1].geom.dx == 77u);
+        gB.presentForceFail = true;
+        assert(!d.kickOnceMultiLayer(&reqFb2));
+        gB.presentForceFail = false;
+        d.directToBoot(); // already directBoot == true
+        assert(d.retireSwap(&reqFb2, true, 0)); // GPU early-retire path
+        assert(d.mlValidatedCount() == 1u);
+        assert(!state.valLayerState[0].active); // reqFb2 purged!
+        assert(state.valLayerState[1].active && state.valLayerState[1].geom.dx == 77u); // reqQueued2 preserved!
+        d.removeValidated(&reqQueued2);
+        assert(!state.valLayerState[1].active);
+    }
+
+    /* Cleanup allocated mock slots cleanly for LeakSanitizer. */
+    for (unsigned k = 0; k < 12; ++k) {
+        if (state.slots[k].compMemory) state.slots[k].compMemory->complete();
+    assert 'bool are_timings_enabled() const override' in text, 'FAIL: missing macOS slot 470 are_timings_enabled'
+    assert 'void clear_up_swap_queue_gated() override' in text, 'FAIL: missing macOS slot 471 clear_up_swap_queue_gated'
+    assert 'IOReturn getDigitalModeBlock(' in text, 'FAIL: missing macOS slot 333 getDigitalModeBlock'
+    assert 'd->mlClearAllSlotAnchors();' in text, 'FAIL: missing stop() mlClearAllSlotAnchors() cleanup'
+    assert 'mlLookupSlotAnchor(surf,memory)' in text, 'FAIL: missing validateSwapMultiLayer() anchor cache lookup'
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                    '-DNATIVE_LEGACY_MACOS=1',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
     /* 8. macOS TAILQ_INSERT_HEAD priority cursor preemption */
     auto reqDeskA = makeMlReq(lSurfs, sRects, dRects, 0x80000003U, 0x80000000U, 0xff000000U);
     auto reqCurB = makeMlReq(only01, sRects, dRects, 0x00000002U, 0x00000000U, 0);
