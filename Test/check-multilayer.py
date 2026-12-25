@@ -69,6 +69,11 @@ methods_code = '\n'.join([
     direct_to_boot_method,
     vsync_tick_method,
     kick_ml_method,
+    '    void beginCopyFallback(const OriginalLegacySwapRequest *request) {\n'
+    '        PE_Video video=gVideo; const auto width=dispW,height=dispH;\n' +
+        extract('        BootWrite write;\n        if(!beginBootWrite(write))return;\n        if(directOn',
+                '        bootPreFilledBlack=false;\n        noteScanTaken(request,&scanBlank);') +
+    '        assert(false && "expected deferred copy");\n    }',
     validate_ml_method,
 ]).replace('IOMobileFramebufferLegacy::', '').replace('clear_up_swap_queue_gated();', 'familyClear();').replace('__asm__ volatile("dsb sy" ::: "memory");', '')
 
@@ -167,6 +172,7 @@ struct PE_Video {
 struct OSObject {
     const char *cls;
     unsigned retains = 1;
+    OSObject() : cls("OSObject") {}
     explicit OSObject(const char *c) : cls(c) {}
     bool metaCast(const char *name) const { return cls && std::strcmp(cls, name) == 0; }
     void retain() { ++retains; }
@@ -338,10 +344,12 @@ static bool native_dpu_ubwc_companion_matches(uint64_t pa, const IOMemoryDescrip
     return gB.ubwcMatchOverride && (active ? pa == gB.ubwcAnchor && mem == gB.ubwcComp : pa != gB.ubwcAnchor);
 }
 static std::function<void()> beforeSlotMap;
+static bool refuseMapping = false;
 static uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *, unsigned count) {
     if (beforeSlotMap) beforeSlotMap();
     assert(slot < 12u);
     assert(count > 0u);
+    if (refuseMapping) return 0;
     gMappedSlotMask |= (1u << slot);
     return 0x10000000U + slot * 0x04000000U;
 }
@@ -525,7 +533,21 @@ struct Timer {
     void wakeAtTime(uint64_t t) { lastWake = t; }
 };
 
-struct Display {
+struct IOWorkLoop {
+    bool gated = false;
+    template<class Action> IOReturn runAction(Action action, OSObject *owner, void *arg) {
+        assert(!gated);
+        gated = true;
+        const auto result = action(owner, arg, nullptr, nullptr, nullptr);
+        gated = false;
+        return result;
+    }
+};
+
+struct Display : OSObject {
+    using NativeLegacyDisplay = Display;
+    IOWorkLoop loop;
+    IOWorkLoop *getWorkLoop() { return &loop; }
     uint64_t displayId = ++gNextDisplayId;
     static constexpr uint32_t kBootIova = 0xb8000000U, kBootStride = 0x2fa0U, kCtlFlush = 0x15018U;
     uint32_t dispW = 1206, dispH = 2622;
@@ -649,13 +671,16 @@ struct Display {
     const OriginalLegacySwapRequest *pendingSwapRequest() const {
         return !mockQueue.empty() ? mockQueue.front() : pendingReq;
     }
-    mutable unsigned queuedAfterCalls = 0;
+    mutable unsigned queuedAfterCalls = 0, gatedWalks = 0;
     const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *r) const {
         ++queuedAfterCalls;
-        if (!r || mockQueue.empty()) return nullptr;
-        for (size_t i = 0; i + 1 < mockQueue.size(); ++i) {
-            if (mockQueue[i] == r) return mockQueue[i + 1];
+        if (loop.gated) ++gatedWalks;
+        assert(r);
+        if (mockQueue.empty()) { assert(r == pendingReq); return nullptr; }
+        for (size_t i = 0; i < mockQueue.size(); ++i) {
+            if (mockQueue[i] == r) return i + 1 < mockQueue.size() ? mockQueue[i + 1] : nullptr;
         }
+        assert(false && "only a live family queue node may be followed");
         return nullptr;
     }
     bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *r) {
@@ -852,7 +877,7 @@ int main() {
         std::puts("PASS R3-M5 shutdown clears only owned matching anchors and leaves external DP slots untouched");
     }
 
-    Display d;
+    Display d{};
     assert(d.desiredDirectLayers() == 4);
     gBackendContended = true;
     assert(d.desiredDirectLayers() == 1);
@@ -1446,6 +1471,10 @@ int main() {
     gB.refusePresent = false; gNowUs += 500;
     d.pendingQueueKick = false;
     assert(d.kickOnceMultiLayer(&req4) && d.latchRequest && d.reslotSince(&req4));
+    // An activated macOS request is now absent from the family queue.
+    const auto activeSince = d.reslotSince(&req4);
+    d.mlPruneStaleValidated();
+    assert(d.reslotSince(&req4) == activeSince);
     confirm();
     auto invalid = req4;
     std::memset(invalid.raw + kRequestDims, 0, 8);
@@ -1490,6 +1519,66 @@ int main() {
     confirm();
     assert(!d.reslotSince(&req4));
     std::puts("PASS R2-M7 independent first-rejection deadlines across cursor and fence preemption");
+
+    // Drop a refused head without either cancellation hook. Reuse its exact
+    // address before the next timer tick, or let the parked retry see the loss.
+    for (bool timerFirst : {false, true}) {
+        auto reused = req4;
+        const auto failures = d.failed;
+        gB.refusePresent = true;
+        submit(&reused);
+        gB.refusePresent = false;
+        assert(d.pendingQueueKick && d.reslotSince(&reused));
+        d.rememberFailedRetirement(&reused);
+        Display::ValidatedPlan cached{};
+        assert(d.mlCopyValidatedPlan(&reused, &cached) && cached.terminalFailure);
+        d.mockQueue.clear();
+        if (timerFirst) {
+            gNowUs += 500; d.latchTick();
+            assert(!d.mlIsValidated(&reused) && !d.reslotSince(&reused));
+        }
+        reused = req4;
+        assert(d.validateSwapMultiLayer(&reused));
+        assert(d.mlCopyValidatedPlan(&reused, &cached) && !cached.hasRetryState());
+        d.mockQueue.push_back(&reused);
+        d.pendingQueueKick = false;
+        assert(d.kickOnceMultiLayer(&reused) && d.latchRequest == &reused);
+        confirm();
+        assert(d.failed == failures && !d.mlValidatedCount());
+    }
+    // Fill every slot with a family-owned retry or terminal failure. Drop
+    // and free the entire queue without giving the frontend a cancellation.
+    for (bool adopt : {false, true}) {
+        std::vector<OriginalLegacySwapRequest> requests(Display::MultiLayerState::kPlanSlots, req4);
+        const auto since = mach_absolute_time();
+        for (unsigned i = 0; i < requests.size(); ++i) {
+            auto *r = &requests[i];
+            assert(d.validateSwapMultiLayer(r));
+            d.mockQueue.push_back(r);
+            if (i & 1) d.rememberFailedRetirement(r);
+            else assert(d.reslotSince(r, since) == since);
+        }
+        gNowUs += 50001;
+        const auto walks = d.queuedAfterCalls, gated = d.gatedWalks;
+        assert(!d.validateSwapMultiLayer(&req4));
+        assert(d.queuedAfterCalls - walks == d.gatedWalks - gated);
+        assert(!d.mlAdoptUnvalidatedSwap(&req4) && !d.mlIsValidated(&req4));
+        assert(d.mlValidatedCount() == requests.size());
+        for (unsigned i = 0; i < requests.size(); ++i) {
+            Display::ValidatedPlan cached{};
+            assert(d.mlCopyValidatedPlan(&requests[i], &cached));
+            assert(cached.terminalFailure == bool(i & 1) && cached.retrySince == ((i & 1) ? 0 : since));
+        }
+        d.mockQueue.clear();
+        std::vector<OriginalLegacySwapRequest>().swap(requests);
+        if (!adopt) assert(d.validateSwapMultiLayer(&req4));
+        d.mockQueue.push_back(&req4);
+        assert(d.kickOnceMultiLayer(&req4) && d.latchRequest == &req4);
+        assert(d.mlValidatedCount() == 1 && !d.reslotSince(&req4));
+        confirm();
+        assert(!d.mlValidatedCount());
+    }
+    std::puts("PASS R5-M8 fresh pointer reuse and validation/adoption after 32 freed orphans, all live deadlines protected");
 
     // R2-B4: never let a cached plan authorize a smaller replacement.
     IOMemoryDescriptor shortRgb(0xe1000000ULL, sFull.alloc - 1);
@@ -1712,8 +1801,8 @@ int main() {
     int shown[4];
     std::memcpy(shown, state.shownSlots, sizeof(shown));
     OSObject *partialLayers[4] = {&sFull, &extraSurf, surfs[2], surfs[3]};
-    // Cursor alone, cursor plus background, or all surfaces without a background.
-    for (unsigned updates : {2U, 0x80000002U, 0xfU}) {
+    // Even a full-screen base plus cursor still inherits live layers 2 and 3.
+    for (unsigned updates : {2U, 0x80000002U, 0x80000003U, 0xfU}) {
         auto partial = makeMlReq(partialLayers, sRects, dRects, updates, 0, 0);
         const auto failures = d.failed;
         submit(&partial);
@@ -1729,7 +1818,7 @@ int main() {
     std::puts("PASS R3-M2 partial updates fail unshown without erasing four inherited layers or their background");
     // A priority cursor takes the head while the full replacement is waiting
     // for its black GOP latch. The released slots must not become a blank base
-    // for the cursor or for a plan that omits one of the four erased layers.
+    // for the cursor or for a partial desktop.
     {
         auto replacement = makeMlReq(partialLayers, sRects, dRects, 0x8000000fU, 0, shownBg);
         auto cursor = reqCurB;
@@ -1743,6 +1832,8 @@ int main() {
         assert(!d.transferred && d.pendingSwapRequest() == &cursor && !d.scanoutSlotMask());
         assert(d.kickOnceMultiLayer(&cursor) && d.failed == failures + 1);
         auto omitted = makeMlReq(partialLayers, sRects, dRects, 0x80000003U, 0, shownBg);
+        const uint32_t inset[] = {1, 0, d.dispW - 1, d.dispH};
+        std::memcpy(omitted.raw + kRequestRect1, inset, sizeof(inset));
         assert(d.validateSwapMultiLayer(&omitted));
         d.mockQueue.insert(d.mockQueue.begin(), &omitted);
         assert(d.kickOnceMultiLayer(&omitted) && d.failed == failures + 2);
@@ -1765,6 +1856,110 @@ int main() {
         assert(d.scanoutSlotMask() == 0x00f);
     }
     std::puts("PASS R4-M7 priority cursor before GOP confirmation fails unshown until a full replacement latches");
+
+    // Occupy all eight slots again. A successful GOP poll has its own
+    // hardware deadline, independent of the replacement's refusal budget.
+    for (uint32_t nextMask : {0U, 0x80000003U, 0x80000001U}) {
+        state.slotMask = 0xf00;
+        submit(&high);
+        gNowUs += 500000; d.latchTick();
+        state.slotMask = 0xf0f;
+        assert(d.unconfirmedSlotMask == 0xf00 && d.scanoutSlotMask() == 0xf);
+        auto replacement = makeMlReq(partialLayers, sRects, dRects, 0x8000000fU, 0, shownBg);
+        const auto failures = d.failed;
+        submit(&replacement);
+        assert(d.backendBootConfirmPending && d.backendBootConfirmCaller == Display::BootCaller::Recovery);
+        const auto original = d.reslotSince(&replacement);
+        gNowUs += 50000; d.latchTick();
+        assert(original && d.backendBootConfirmPending && d.failed == failures);
+        gB.refusePresent = true;
+        gB.ctlFlushReg = 0; gNowUs += 10000; d.latchTick();
+        assert(d.bootScanoutCurrent() && state.recoveryNeedsFullFrame && state.requiredUpdates == 0x8000000fU);
+        assert(!d.latchRequest && d.pendingQueueKick && d.failed == failures);
+        assert(d.reslotSince(&replacement) == mach_absolute_time() && d.reslotSince(&replacement) > original);
+        gB.refusePresent = false;
+        if (!nextMask) {
+            gNowUs += 49999;
+            assert(!d.expireParkedReslot());
+            d.pendingQueueKick = false;
+            assert(d.kickOnceMultiLayer(&replacement) && d.latchRequest == &replacement);
+            assert(gB.lastActiveMask == 0xf && state.recoveryNeedsFullFrame);
+            confirm();
+            assert(d.failed == failures);
+            submit(&reqCurB);
+            assert(d.latchRequest == &reqCurB && gB.lastActiveMask == 0xf);
+            confirm();
+        } else {
+            gNowUs += 50000; d.latchTick();
+            assert(d.failed == failures + 1 && d.mockQueue.empty() && !d.reslotSince(&replacement));
+            if (nextMask == 0x80000001U) d.clear_up_swap_queue_gated();
+            const auto sent = gB.presentCalls;
+            auto cursorOnly = makeMlReq(oneOverlay, sRects, dRects, 0x8000000fU, 0, shownBg);
+            auto cropped = makeMlReq(pair, sRects, dRects, nextMask, 0, shownBg);
+            const uint32_t halfHeight = d.dispH / 2;
+            std::memcpy(cropped.raw + kRequestRect1 + 12, &halfHeight, 4);
+            for (auto *partial : {&reqCurB, &reqPingPong, &cursorOnly, &cropped}) {
+                const auto before = d.failed;
+                submit(partial);
+                assert(d.failed == before + 1 && d.mockQueue.empty() && state.recoveryNeedsFullFrame);
+                assert(!d.latchRequest && !d.scanoutSlotMask() && gB.presentCalls == sent);
+            }
+            auto desktop = makeMlReq(pair, sRects, dRects, nextMask, 0, shownBg);
+            submit(&desktop);
+            assert(d.latchRequest == &desktop && gB.lastActiveMask == (nextMask & 0xfU));
+            assert(state.recoveryNeedsFullFrame && state.requiredUpdates == 0x8000000fU);
+            confirm();
+            submit(&reqCurB);
+            assert(d.latchRequest == &reqCurB && gB.lastActiveMask == 3);
+            confirm();
+        }
+        assert(!state.recoveryNeedsFullFrame && !state.requiredUpdates && d.mockQueue.empty());
+        state.slotMask = 0x00f;
+        submit(&req4);
+        assert(d.latchRequest == &req4);
+        confirm();
+        assert(d.scanoutSlotMask() == 0x00f);
+    }
+    std::puts("PASS R5-M6 60 ms GOP latch renews retry, terminal failure permits a smaller full desktop but no partial frame");
+
+    // Fail a valid BGRA mapping, then preempt the real black prefill and
+    // Copy submission before any CPU or GPU writer can draw the desktop.
+    IOMemoryDescriptor copyMem(0xe9000000ULL, mFull.len);
+    FakeSurface copySurface(&copyMem, sFull.w, sFull.h, sFull.stride, sFull.alloc, sFull.fmt, 0);
+    {
+        state.slotMask = 0xf0f;
+        OSObject *copyLayers[4] = {&copySurface, nullptr, nullptr, nullptr};
+        auto copy = makeMlReq(copyLayers, sRects, dRects, 0x8000000fU, 0, 0xff000000U);
+        const auto sent = gB.presentCalls, failures = d.failed;
+        assert(d.validateSwapMultiLayer(&copy));
+        d.mockQueue.push_back(&copy);
+        refuseMapping = true;
+        assert(!d.kickOnceMultiLayer(&copy));
+        refuseMapping = false;
+        std::memset(bootFb.data(), 0xaa, bootFb.size());
+        d.beginCopyFallback(&copy);
+        std::memcpy(&blankPx, bootFb.data(), 4);
+        assert(blankPx == 0xff000000U && d.bootPreFilledBlack && d.backendBootConfirmPending);
+        assert(d.backendBootConfirmCaller == Display::BootCaller::Copy && !state.recoveryNeedsFullFrame);
+        assert(d.validateSwapMultiLayer(&reqCurB));
+        d.mockQueue.insert(d.mockQueue.begin(), &reqCurB);
+        gB.ctlFlushReg = 0; gNowUs += 1000; d.latchTick();
+        assert(d.bootScanoutCurrent() && state.recoveryNeedsFullFrame && !d.scanoutSlotMask());
+        assert(d.pendingSwapRequest() == &reqCurB && d.kickOnceMultiLayer(&reqCurB));
+        assert(d.failed == failures + 1 && !d.latchRequest && gB.presentCalls == sent);
+        assert(d.pendingSwapRequest() == &copy && d.kickOnceMultiLayer(&copy));
+        assert(d.latchRequest == &copy && gB.lastActiveMask == 1 && state.recoveryNeedsFullFrame);
+        confirm();
+        assert(!state.recoveryNeedsFullFrame && !state.requiredUpdates);
+        submit(&reqCurB);
+        assert(gB.lastActiveMask == 3 && gB.armedKeys[0] == copyMem.basePa);
+        confirm();
+        state.slotMask = 0x00f;
+        submit(&req4);
+        assert(d.latchRequest == &req4);
+        confirm();
+    }
+    std::puts("PASS R5-M7 priority cursor preempting a Copy latch fails unshown until a desktop latches");
     state.slotMask = 0xf00;
     submit(&high);
     assert(d.latchRequest == &high && d.scanoutSlotMask() == 0xf0f);
@@ -1863,12 +2058,14 @@ int main() {
         assert(!successor.mlIsValidated(&pressure.front()));
         successor.mockQueue.push_back(&pressure[1]);
         successor.rememberFailedRetirement(&pressure[1]);
-        for (unsigned i = 2; i < pressure.size(); ++i)
+        for (unsigned i = 2; i < pressure.size(); ++i) {
+            successor.mockQueue.push_back(&pressure[i]);
             assert(successor.reslotSince(&pressure[i], since) == since);
-        const auto walks = successor.queuedAfterCalls;
+        }
+        const auto walks = successor.queuedAfterCalls, gated = successor.gatedWalks;
         const auto background = successor.ml->valBackground;
         assert(!successor.validateSwapMultiLayer(&reqBlackBlank) && !gLastValAccepted && !gPanelBlanked);
-        assert(successor.queuedAfterCalls == walks && successor.ml->valBackground == background);
+        assert(successor.queuedAfterCalls - walks == successor.gatedWalks - gated && successor.ml->valBackground == background);
         assert(!successor.mlAdoptUnvalidatedSwap(&reqBlackBlank) && !successor.mlIsValidated(&reqBlackBlank));
         assert(successor.mlCopyValidatedPlan(&pressure[1], &deferred) && deferred.terminalFailure && !deferred.retrySince);
         gBackendContended = true;
@@ -1877,8 +2074,9 @@ int main() {
         successor.mlPruneStaleValidated();
         assert(successor.mlCopyValidatedPlan(&desktop, &deferred) && deferred.terminalFailure && deferred.retrySince == since);
         assert(successor.mlValidatedCount() == 32);
-        successor.mockQueue.pop_back();
-        for (auto &r : pressure) successor.removeValidated(&r);
+        successor.mockQueue.resize(2);
+        successor.mlPruneStaleValidated();
+        assert(successor.mlValidatedCount() == 2);
         // The cursor cannot allocate from this pool either.
         assert(successor.kickOnceMultiLayer(&cursor) && successor.failed == failures + 1);
         assert(successor.pendingSwapRequest() == &desktop && successor.reslotSince(&desktop) == since);
@@ -1931,11 +2129,12 @@ int main() {
         assert(mFull.prepared == 1 && mFull.retains == 1);
         unmapped = true;
     };
-    gB.ctlFlushReg = 0; gNowUs += 1000; successor.latchTick();
+    // The deferred submission can also confirm just inside the 500 ms limit.
+    gB.ctlFlushReg = 0; gNowUs += 499499; successor.latchTick();
     beforeSlotMap = nullptr;
     assert(unmapped && !successor.backendBootConfirmPending && successor.latchRequest == &two);
     assert(successor.ml->recoveryNeedsFullFrame);
-    assert(successor.reslotSince(&two) == recoverySince && successor.retireCalls == beforeRecovery);
+    assert(successor.reslotSince(&two) == mach_absolute_time() && successor.retireCalls == beforeRecovery);
     assert(gB.presentCalls == sent + 1 && gB.lastActiveMask == 3 && gBootFlipCalls == flips + 2);
     assert(ubwcSrc.retains == 1 && ubwcComp.retains == 1 && ubwcSurf.retains == 1);
     for (const auto &owner : gRetiringBacking) assert(!owner.surface && !owner.memory && !owner.compMemory);

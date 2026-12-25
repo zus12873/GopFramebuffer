@@ -1358,8 +1358,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mlUnlock(st);
         return id;
     }
-    bool mlStoreValidatedPlan(const OriginalLegacySwapRequest *request,const ValidatedPlan &plan,bool updateValState=true,bool onWorkLoop=false,bool updateValOnlyIfEmpty=false) {
+    bool mlStoreValidatedPlan(const OriginalLegacySwapRequest *request,const ValidatedPlan &plan,bool onWorkLoop=false,bool updateValOnlyIfEmpty=false) {
         if(!ml || !request)return false;
+        if(onWorkLoop)mlPruneStaleValidated();
         const uint64_t us=nowUs(),mt=mach_absolute_time();
         const IOInterruptState st=mlLock();
         bool anyValid=false;
@@ -1392,14 +1393,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         stored.validatedAtUs=us;
         stored.validatedAtMach=mt;
         stored.traceReqId=0;
-        // Revalidation and adoption after deferred startup keep the original budget.
+        // A matching address can be a revalidation or a recycled request.
+        // Only the gated path can establish that the family still owns it.
         stored.retrySince=ml->plans[slot].request==request?ml->plans[slot].retrySince:0;
         stored.terminalFailure=ml->plans[slot].request==request && ml->plans[slot].terminalFailure;
         for(unsigned i=0;i<8;++i)if(validated[i]==request && !stored.retrySince)
             stored.retrySince=validatedRetrySince[i];
+        if(!onWorkLoop && stored.hasRetryState()){mlUnlock(st);return false;}
         stored.valid=true;
         ml->plans[slot]=stored;
-        if(updateValState && (!updateValOnlyIfEmpty || !anyValid)) {
+        if(!updateValOnlyIfEmpty || !anyValid) {
             for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
                 ml->valLayerState[l].active=plan.layers[l].active;
                 if(plan.layers[l].active) {
@@ -1416,6 +1419,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         mlUnlock(st);
         return true;
+    }
+    bool mlCacheValidation(const OriginalLegacySwapRequest *request,ValidatedPlan &plan) {
+        if(mlStoreValidatedPlan(request,plan))return true;
+        // A protected match or a full cache needs a family queue walk. Drop
+        // the plan lock before taking the work-loop gate, then retry once.
+        IOWorkLoop *loop=getWorkLoop();
+        if(!loop)return false;
+        plan.request=request;
+        return loop->runAction([](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
+            auto *d=static_cast<NativeLegacyDisplay *>(owner);
+            const auto &p=*static_cast<const ValidatedPlan *>(arg);
+            return d->mlStoreValidatedPlan(p.request,p,true)?kIOReturnSuccess:kIOReturnNotReady;
+        },this,&plan)==kIOReturnSuccess;
     }
     bool mlCopyValidatedPlan(const OriginalLegacySwapRequest *request,ValidatedPlan *out) const {
         if(!ml || !request || !out)return false;
@@ -1476,12 +1492,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!ml)return;
         const uint64_t now=nowUs();
         const IOInterruptState st=mlLock();
-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
-            const OriginalLegacySwapRequest *r=ml->plans[i].request;
-            if(!ml->plans[i].valid || !r || !ml->plans[i].validatedAtUs || now<=ml->plans[i].validatedAtUs+20000ull)continue;
-            if(ml->plans[i].hasRetryState() || mlIsLiveRequest(r) || mlIsQueuedSwap(r))continue;
-            ml->plans[i]={};
+        // Retry state belongs only to a queued or activated swap. A saved
+        // address is a comparison key, never a node to follow after a drop.
+        for(auto &plan:ml->plans) {
+            if(!plan.valid)continue;
+            if(plan.hasRetryState()) {
+                if(!familyOwnsDeferredSwap(plan.request))plan={};
+                continue;
+            }
+            if(!plan.validatedAtUs || now<=plan.validatedAtUs+20000ull)continue;
+            if(!mlIsLiveRequest(plan.request) && !mlIsQueuedSwap(plan.request))plan={};
         }
+        // A promoted display can still have a legacy deadline to import.
+        for(unsigned i=0;i<8;++i)
+            if(validatedRetrySince[i] && !familyOwnsDeferredSwap(validated[i]))validatedRetrySince[i]=0;
         mlUnlock(st);
     }
     void mlReleaseReservations(bool notifyBackend=true) {
@@ -3030,9 +3054,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         backendBootConfirmCaller=caller;
         backendConfirmSuspended=false;
     }
-    bool completeBootLatchConfirmed(BootCaller caller=BootCaller::None) {
-        const auto confirmed=caller==BootCaller::Recovery?ConfirmedScanout::Recovery:ConfirmedScanout::Boot;
+    bool completeBootLatchConfirmed(BootCaller caller=BootCaller::None,const OriginalLegacySwapRequest *request=nullptr) {
+        // Copy has only prefilled black at this point. Even after the copy
+        // finishes, GOP pixels cannot be inherited as a mapped DPU layer.
+        const bool needsDesktop=caller==BootCaller::Recovery || caller==BootCaller::Copy;
+        const auto confirmed=needsDesktop?ConfirmedScanout::Recovery:ConfirmedScanout::Boot;
         if(!publishProtectedScanoutState(confirmed))return false;
+        if(ml && confirmed==ConfirmedScanout::Recovery && request) {
+            // The GOP submission met its retry deadline. Its hardware wait
+            // must not consume the budget for submitting the replacement.
+            const uint64_t now=mach_absolute_time();
+            const IOInterruptState st=mlLock();
+            for(auto &plan:ml->plans)
+                if(plan.valid && plan.request==request && plan.retrySince)plan.retrySince=now;
+            mlUnlock(st);
+        }
         clearBootConfirm();
         native_legacy_direct[8]=native_legacy_direct[8]+1;
         return true;
@@ -3117,7 +3153,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(latchedNow) {
             const OriginalLegacySwapRequest *req=backendBootConfirmRequest;
             const BootCaller caller=backendBootConfirmCaller;
-            if(!completeBootLatchConfirmed(caller)){b.release();return failConfirmation();}
+            if(!completeBootLatchConfirmed(caller,req)){b.release();return failConfirmation();}
             // Keep the route pinned while the caller consumes this latch.
             if(!backendFlipDeferred && !latchRequest && caller!=BootCaller::None) {
                 resumeBootCaller(req,caller);
@@ -3196,7 +3232,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     armBackendFlipRetry();
                     return true;
                 }
-                if(!completeBootLatchConfirmed(caller)) {
+                if(!completeBootLatchConfirmed(caller,request)) {
                     bootScanoutUncertain=true;
                     if(request)failUnshownSwap(request,true);
                     return true;
@@ -4310,7 +4346,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void latchTick() {
         if(retryDeferredBackendFlip())return;
         if(!latchRequest){
-            if(pendingQueueKick && !expireParkedReslot()){(void)tryRefreshFallbackAwake();consumePendingQueueKick();}
+            if(!pendingQueueKick)return;
+            // The family can drop a parked head without calling a cancel hook.
+            if(ml)mlPruneStaleValidated();
+            if(!expireParkedReslot()){(void)tryRefreshFallbackAwake();consumePendingQueueKick();}
             return;
         }
         uint64_t latchNow=mach_absolute_time();
@@ -4609,7 +4648,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             armBackendFlipRetry();
             return BootTransition::Deferred;
         }
-        if(!completeBootLatchConfirmed(caller)) {
+        if(!completeBootLatchConfirmed(caller,request)) {
             bootScanoutUncertain=true;
             return BootTransition::Failed;
         }
@@ -5197,7 +5236,17 @@ public:
                 if(!plan.layers[l].surface)fullReplacement=false;
             }
         }
-        if(ml->recoveryNeedsFullFrame && (!fullReplacement || !mlSuppliesRequiredUpdates(plan))) {
+        // Before GOP, the loop above excludes any inherited live layer.
+        // After GOP there are no such layers. A new desktop can use fewer
+        // planes, but it must supply the entire base and its own background.
+        // A blank has no base to prove coverage, so require explicit disables.
+        if(fullReplacement && plan.activeMask) {
+            uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
+            const auto &base=plan.layers[0];
+            const auto &g=base.geom;
+            fullReplacement=base.active && !g.dx && !g.dy && g.dw==w && g.dh==h;
+        }
+        if(ml->recoveryNeedsFullFrame && (!fullReplacement || (!plan.activeMask && !mlSuppliesRequiredUpdates(plan)))) {
             failUnshownSwap(request,canTimerKickNow());
             return true;
         }
@@ -6456,7 +6505,7 @@ public:
                 }
             }
         }
-        if(!mlStoreValidatedPlan(request,plan,true,true,true))return false;
+        if(!mlStoreValidatedPlan(request,plan,true,true))return false;
         stat(0);note(1,-1,request);
         return true;
     }
@@ -6464,7 +6513,7 @@ public:
         OSObject *firstSurface=nullptr;unsigned reason=1;
         ValidatedPlan plan={};
         const bool valid=mlBuildSwapPlan(request,false,plan,reason,firstSurface,true);
-        const bool accepted=valid && mlStoreValidatedPlan(request,plan);
+        const bool accepted=valid && mlCacheValidation(request,plan);
         if(accepted) {
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
             handOffConsole();
