@@ -653,6 +653,8 @@ struct Display {
         uint32_t curBackground = 0, nextBackground = 0, valBackground = 0;
         bool pendingHasCounter = false, haveFrameCounter = false, latchCanceled = false;
         uint32_t pendingStartCounter = 0, lastFrameCounter = 0, pendingActiveCount = 0;
+        bool pendingFullReplacement = false, recoveryNeedsFullFrame = false;
+        uint32_t requiredUpdates = 0;
         const OriginalLegacySwapRequest *activeRequest = nullptr;
         DirectSlot slots[kMaxSlots] = {};
     };

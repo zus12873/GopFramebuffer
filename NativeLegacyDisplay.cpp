@@ -1217,6 +1217,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         bool incompatible;
         bool terminalFailure;
         bool valid;
+        bool hasRetryState() const {return retrySince || terminalFailure;}
     };
     struct LayerCurState {
         bool active;
@@ -1264,6 +1265,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         bool pendingHasCounter;
         uint32_t pendingStartCounter;
         uint32_t pendingActiveCount;
+        bool pendingFullReplacement;
+        bool recoveryNeedsFullFrame;
+        // Request-mask bits that cannot be inherited. Validation also reads
+        // this snapshot off the work loop before publishing blank intent.
+        uint32_t requiredUpdates;
         const OriginalLegacySwapRequest *activeRequest;
         bool latchCanceled;
         ValidatedPlan plans[kPlanSlots];
@@ -1285,6 +1291,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return r && (r==latchRequest || r==fenceFor || r==gpuRequest || r==stagedRequest ||
                      (ml && r==ml->activeRequest) || r==pendingSwapRequest());
     }
+    bool mlSuppliesRequiredUpdates(const ValidatedPlan &plan) const {
+        const uint32_t required=__atomic_load_n(&ml->requiredUpdates,__ATOMIC_ACQUIRE);
+        if((required & 0x80000000u) && !plan.bgUpdated)return false;
+        for(unsigned l=0;l<native_dpu::kMaxLayers;++l)
+            if((required & (1u<<l)) && !plan.layers[l].updated)return false;
+        return true;
+    }
     bool mlIsValidated(const OriginalLegacySwapRequest *request) const {
         if(!ml || !request)return false;
         const IOInterruptState st=mlLock();
@@ -1295,11 +1308,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mlUnlock(st);
         return found;
     }
-    void mlRemoveValidated(const OriginalLegacySwapRequest *request) {
+    void mlRemoveValidated(const OriginalLegacySwapRequest *request,bool speculativeOnly=false) {
         if(!ml || !request)return;
         const IOInterruptState st=mlLock();
-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
-            if(ml->plans[i].valid && ml->plans[i].request==request)ml->plans[i]={};
+        for(auto &plan:ml->plans) {
+            if(plan.valid && plan.request==request && !(speculativeOnly && plan.hasRetryState()))plan={};
         }
         mlUnlock(st);
     }
@@ -1345,8 +1358,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mlUnlock(st);
         return id;
     }
-    void mlStoreValidatedPlan(const OriginalLegacySwapRequest *request,const ValidatedPlan &plan,bool updateValState=true,bool onWorkLoop=false,bool updateValOnlyIfEmpty=false) {
-        if(!ml || !request)return;
+    bool mlStoreValidatedPlan(const OriginalLegacySwapRequest *request,const ValidatedPlan &plan,bool updateValState=true,bool onWorkLoop=false,bool updateValOnlyIfEmpty=false) {
+        if(!ml || !request)return false;
         const uint64_t us=nowUs(),mt=mach_absolute_time();
         const IOInterruptState st=mlLock();
         bool anyValid=false;
@@ -1365,10 +1378,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(slot<0) {
             uint64_t bestAt=UINT64_MAX;
             for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
-                if(mlIsLiveRequest(ml->plans[i].request) || (onWorkLoop && mlIsQueuedSwap(ml->plans[i].request)))continue;
-                if(ml->plans[i].validatedAtUs<bestAt){bestAt=ml->plans[i].validatedAtUs;slot=int(i);}
+                const auto &candidate=ml->plans[i];
+                // A priority head can hide a queued failure or deadline from
+                // validation, which cannot walk the family queue off-loop.
+                if(candidate.hasRetryState() || mlIsLiveRequest(candidate.request) ||
+                   (onWorkLoop && mlIsQueuedSwap(candidate.request)))continue;
+                if(candidate.validatedAtUs<bestAt){bestAt=candidate.validatedAtUs;slot=int(i);}
             }
-            if(slot<0)slot=0;
+            if(slot<0){mlUnlock(st);return false;}
         }
         ValidatedPlan stored=plan;
         stored.request=request;
@@ -1398,6 +1415,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             ml->valBackground=plan.background;
         }
         mlUnlock(st);
+        return true;
     }
     bool mlCopyValidatedPlan(const OriginalLegacySwapRequest *request,ValidatedPlan *out) const {
         if(!ml || !request || !out)return false;
@@ -1461,7 +1479,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
             const OriginalLegacySwapRequest *r=ml->plans[i].request;
             if(!ml->plans[i].valid || !r || !ml->plans[i].validatedAtUs || now<=ml->plans[i].validatedAtUs+20000ull)continue;
-            if(mlIsLiveRequest(r) || mlIsQueuedSwap(r))continue;
+            if(ml->plans[i].hasRetryState() || mlIsLiveRequest(r) || mlIsQueuedSwap(r))continue;
             ml->plans[i]={};
         }
         mlUnlock(st);
@@ -1496,6 +1514,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         ml->allocatingSlotMask=0u;
         ml->pendingHasCounter=false;
         ml->pendingActiveCount=0u;
+        ml->pendingFullReplacement=false;
         ml->activeRequest=nullptr;
         ml->latchCanceled=false;
     }
@@ -1511,6 +1530,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         ml->allocatingSlotMask=0u;
         ml->pendingHasCounter=false;
         ml->pendingActiveCount=0u;
+        ml->pendingFullReplacement=false;
         ml->activeRequest=nullptr;
         ml->latchCanceled=false;
     }
@@ -1805,6 +1825,29 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         return true;
     }
+    LayerCurState legacyLayerState(int slot,uint32_t stride) const {
+        // Only full-screen 1:1 BGRA reaches the legacy direct path. Verify
+        // the retained surface still describes the fetch we actually armed.
+        if(slot<0 || unsigned(slot)>=kDirectSlots || !stride)return {};
+        const auto &s=directSlots[slot];
+        OSObject *surface=s.surface;
+        if(!surface || !surface->metaCast("IOSurface") || !s.memory ||
+           native_legacy_surface_descriptor(surface)!=s.memory)return {};
+        uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
+        const uint32_t format=native_legacy_surface_format(surface);
+        const uint64_t pitch=nativeSurfaceStride(surface);
+        if(!nativeBgra(format,native_legacy_surface_planes(surface)) ||
+           native_legacy_surface_width(surface)<w || native_legacy_surface_height(surface)<h ||
+           !native_legacy_surface_bounds(w,h,pitch,native_legacy_surface_allocation(surface),s.memory->getLength()) ||
+           (s.compMemory?pitch>stride:pitch!=stride) || (s.ubwc.active && stride!=s.ubwc.pixelPitch))return {};
+        native_dpu::LayerDesc layer={};
+        layer.format=format;
+        layer.stride=stride;
+        layer.geom={0,0,w,h,0,0,w,h};
+        layer.ubwc=s.ubwc;
+        if(!layerExtentValid(s,layer))return {};
+        return {true,format,0,stride,layer.geom,{},s.ubwc};
+    }
     void maybeInitMultiLayer(const NativeDpuBackendOps *ops) {
         if(!backendActive || !ops)return;
         const unsigned layers=directPagesCap>=native_dpu::kMaxSlotPages?backendLayerCount(ops):1u;
@@ -1817,6 +1860,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             // Deferred startup can promote a display with a live legacy frame.
             // Move ownership, including pins, before switching slot pools.
+            state->curLayerState[0]=legacyLayerState(shownSlot,shownStride);
+            state->nextLayerState[0]=pendingSlot>=0?legacyLayerState(pendingSlot,pendingStride):state->curLayerState[0];
+            state->valLayerState[0]=state->nextLayerState[0];
+            if((shownSlot>=0 && !state->curLayerState[0].active) ||
+               (pendingSlot>=0 && !state->nextLayerState[0].active))state->requiredUpdates=1u;
             for(unsigned k=0;k<kDirectSlots;++k) {
                 state->slots[k]=directSlots[k];
                 directSlots[k]={};
@@ -2491,7 +2539,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         latchCoarseWake=false;
         if(latchTimer)latchTimer->setTimeoutUS(2000);
     }
-    enum class ConfirmedScanout { None, Slot, Boot };
+    enum class ConfirmedScanout { None, Slot, Boot, Recovery };
     // A delayed failure or teardown cannot revive hardware keys already
     // released by a newer latch. Pending requests still need their own poll.
     void discardReplacedSlotsLocked() {
@@ -2514,7 +2562,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             // Recheck under the publication lock. A later submission can
             // finish and retire even between the CTL read and this point.
             // Keep the entire table (including overflow) on a stale poll.
-            const bool boot=confirmed==ConfirmedScanout::Boot;
+            const bool boot=confirmed==ConfirmedScanout::Boot || confirmed==ConfirmedScanout::Recovery;
             const uint64_t submission=boot?bootSubmission:slotSubmission;
             if(!submission || submission!=__atomic_load_n(&gScanoutSubmission,__ATOMIC_ACQUIRE)) {
                 unlockRetiringKeys(seq);
@@ -2527,6 +2575,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(boot) {
                 directBoot=true;shownSlot=-1;shownStride=kBootStride;
                 if(ml) {
+                    // Recovery releases the old slots before the interrupted
+                    // request can run again. Remember what it must replace.
+                    if(confirmed==ConfirmedScanout::Recovery) {
+                        ml->recoveryNeedsFullFrame=true;
+                        uint32_t required=0x80000001u | __atomic_load_n(&ml->requiredUpdates,__ATOMIC_RELAXED);
+                        for(unsigned l=0;l<native_dpu::kMaxLayers;++l)
+                            if(ml->curLayerState[l].active || ml->shownSlots[l]>=0)required|=1u<<l;
+                        __atomic_store_n(&ml->requiredUpdates,required,__ATOMIC_RELEASE);
+                    } else if(!ml->recoveryNeedsFullFrame)__atomic_store_n(&ml->requiredUpdates,0u,__ATOMIC_RELEASE);
                     resetMultiLayerStateFields();
                     if(mlValidatedCount()==0u)mlSyncValidatedState();
                 }
@@ -2539,6 +2596,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     if(ps>=0 && ps<int(MultiLayerState::kMaxSlots))submittedAt[ps]=submission;
                 }
                 ml->curBackground=ml->nextBackground;
+                if(ml->pendingFullReplacement)ml->recoveryNeedsFullFrame=false;
+                if(!ml->recoveryNeedsFullFrame) {
+                    const bool unknown=ml->shownSlots[0]>=0 && !ml->curLayerState[0].active;
+                    __atomic_store_n(&ml->requiredUpdates,unknown?1u:0u,__ATOMIC_RELEASE);
+                }
+                ml->pendingFullReplacement=false;
                 ml->reservedSlotMask=0u;
                 ml->pendingHasCounter=false;
                 ml->pendingActiveCount=0u;
@@ -2967,8 +3030,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         backendBootConfirmCaller=caller;
         backendConfirmSuspended=false;
     }
-    bool completeBootLatchConfirmed() {
-        if(!publishProtectedScanoutState(ConfirmedScanout::Boot))return false;
+    bool completeBootLatchConfirmed(BootCaller caller=BootCaller::None) {
+        const auto confirmed=caller==BootCaller::Recovery?ConfirmedScanout::Recovery:ConfirmedScanout::Boot;
+        if(!publishProtectedScanoutState(confirmed))return false;
         clearBootConfirm();
         native_legacy_direct[8]=native_legacy_direct[8]+1;
         return true;
@@ -3053,7 +3117,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(latchedNow) {
             const OriginalLegacySwapRequest *req=backendBootConfirmRequest;
             const BootCaller caller=backendBootConfirmCaller;
-            if(!completeBootLatchConfirmed()){b.release();return failConfirmation();}
+            if(!completeBootLatchConfirmed(caller)){b.release();return failConfirmation();}
             // Keep the route pinned while the caller consumes this latch.
             if(!backendFlipDeferred && !latchRequest && caller!=BootCaller::None) {
                 resumeBootCaller(req,caller);
@@ -3132,7 +3196,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     armBackendFlipRetry();
                     return true;
                 }
-                if(!completeBootLatchConfirmed()) {
+                if(!completeBootLatchConfirmed(caller)) {
                     bootScanoutUncertain=true;
                     if(request)failUnshownSwap(request,true);
                     return true;
@@ -4278,6 +4342,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 for(auto &slot:ml->pendingSlots)slot=-1;
                 ml->pendingHasCounter=false;
                 ml->pendingActiveCount=0;
+                ml->pendingFullReplacement=false;
             } else if(pendingSlot>=0 && pendingSlot<int(kDirectSlots)) {
                 unconfirmedSlotMask|=(1u<<unsigned(pendingSlot));
             }
@@ -4544,7 +4609,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             armBackendFlipRetry();
             return BootTransition::Deferred;
         }
-        if(!completeBootLatchConfirmed()) {
+        if(!completeBootLatchConfirmed(caller)) {
             bootScanoutUncertain=true;
             return BootTransition::Failed;
         }
@@ -5104,15 +5169,20 @@ public:
             return true;
         }
         if(reslotBudgetExpired(request))return retry();
-        if(presentNotDue(request))return true;
-        bool fullReplacement=plan.bgUpdated;
+        // A cursor plus a background cannot replace a desktop even when a
+        // successor display has no local record of the previous owner's slots.
+        bool fullReplacement=plan.bgUpdated && plan.layers[0].updated;
         if(!plan.bgUpdated)plan.background=ml->curBackground;
         plan.activeMask=0u;
         for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
             if(!plan.layers[l].updated) {
                 const LayerCurState &cur=ml->curLayerState[l];
-                // A promoted legacy slot can be visible before it has layer metadata.
-                if(cur.active || ml->shownSlots[l]>=0)fullReplacement=false;
+                if(!cur.active && ml->shownSlots[l]>=0) {
+                    // The inherited slot is live but its layout was unverifiable.
+                    failUnshownSwap(request,canTimerKickNow());
+                    return true;
+                }
+                if(cur.active)fullReplacement=false;
                 plan.layers[l].active=cur.active;
                 plan.layers[l].format=cur.format;
                 plan.layers[l].transfer=cur.transfer;
@@ -5127,6 +5197,11 @@ public:
                 if(!plan.layers[l].surface)fullReplacement=false;
             }
         }
+        if(ml->recoveryNeedsFullFrame && (!fullReplacement || !mlSuppliesRequiredUpdates(plan))) {
+            failUnshownSwap(request,canTimerKickNow());
+            return true;
+        }
+        if(presentNotDue(request))return true;
         plan.blank=(plan.activeMask==0u);
         auto blackBoot=[&](bool recovery) {
             PE_Video blank={};
@@ -5176,6 +5251,9 @@ public:
                 write.release();
                 return retry();
             }
+            // An explicit full blank can reuse the already confirmed GOP.
+            ml->recoveryNeedsFullFrame=false;
+            __atomic_store_n(&ml->requiredUpdates,0u,__ATOMIC_RELEASE);
             noteScanTaken(request,&scanBlank);
             shadowValid=false;
             transferred=true;
@@ -5348,6 +5426,7 @@ public:
         }
         ml->nextBackground=plan.background;
         ml->pendingActiveCount=activeCount;
+        ml->pendingFullReplacement=fullReplacement;
         pendingSlot=slots[0];
         latchUsedBackend=lastFlipUsedBackend;
         latchBackendGen=lastFlipBackendGen;
@@ -6377,25 +6456,25 @@ public:
                 }
             }
         }
-        mlStoreValidatedPlan(request,plan,true,true,true);
+        if(!mlStoreValidatedPlan(request,plan,true,true,true))return false;
         stat(0);note(1,-1,request);
         return true;
     }
     bool validateSwapMultiLayer(const OriginalLegacySwapRequest *request) {
         OSObject *firstSurface=nullptr;unsigned reason=1;
         ValidatedPlan plan={};
-        const bool accepted=mlBuildSwapPlan(request,false,plan,reason,firstSurface,true);
+        const bool valid=mlBuildSwapPlan(request,false,plan,reason,firstSurface,true);
+        const bool accepted=valid && mlStoreValidatedPlan(request,plan);
         if(accepted) {
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
             handOffConsole();
 #endif
-            if(reason==5 && (plan.background & 0x00ffffffu)==0u){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
+            if(reason==5 && mlSuppliesRequiredUpdates(plan)){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
             else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;if(!panelPowerOff){if(wasBlanked)standbyRequested=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);resumeSuspendedConfirmation();}}
-            mlStoreValidatedPlan(request,plan,true,false,false);stat(0);note(1,-1,request);
+            stat(0);note(1,-1,request);
             const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
-        } else {
-            removeValidated(request);
-        }
+        } else if(valid)reason=2;
+        else mlRemoveValidated(request,true);
         native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);
         return accepted;
     }
