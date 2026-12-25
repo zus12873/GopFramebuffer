@@ -1212,6 +1212,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint64_t validatedAtMach;
         uint64_t traceReqId;
         uint64_t seq;
+        uint64_t planId;
         uint64_t retrySince;
         MultiLayerLayerPlan layers[native_dpu::kMaxLayers];
         uint32_t activeMask;
@@ -1284,6 +1285,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         bool latchCanceled;
         ValidatedPlan plans[kPlanSlots];
         uint64_t nextPlanSeq;
+        uint64_t nextPlanId;
+        uint64_t valEpoch;
         IOSimpleLock *planLock;
     };
     MultiLayerState *ml;       // no initializer: zero-allocated by IOKit
@@ -1362,7 +1365,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         for(auto &plan:ml->plans) {
             if(plan.valid && plan.request==request && !(speculativeOnly && plan.hasRetryState())){plan={};removed=true;}
         }
-        if(removed && directBoot)mlSyncValidatedStateLocked();
+        if(removed)mlSyncValidatedStateLocked();
         mlUnlock(st);
     }
     unsigned mlValidatedCount() const {
@@ -1420,18 +1423,31 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
     }
-    bool mlStoreValidatedPlan(const OriginalLegacySwapRequest *request,const ValidatedPlan &plan,bool onWorkLoop=false,bool updateValOnlyIfEmpty=false) {
-        if(!ml || !request)return false;
-        if(onWorkLoop)mlPruneStaleValidated();
-        const uint64_t us=nowUs(),mt=mach_absolute_time();
+    void mlRemoveValidatedIfId(const OriginalLegacySwapRequest *request,uint64_t expectedId,bool speculativeOnly=true) {
+        if(!ml || !request || !expectedId)return;
         const IOInterruptState st=mlLock();
-        bool anyValid=false;
+        bool removed=false;
+        for(auto &plan:ml->plans) {
+            if(plan.valid && plan.request==request && plan.planId==expectedId &&
+               !(speculativeOnly && plan.hasRetryState())){plan={};removed=true;}
+        }
+        if(removed)mlSyncValidatedStateLocked();
+        mlUnlock(st);
+    }
+    uint64_t mlSpeculativeId(const OriginalLegacySwapRequest *request) const {
+        if(!ml || !request)return 0u;
+        const IOInterruptState st=mlLock();
+        uint64_t id=0u;
+        for(const auto &plan:ml->plans) {
+            if(plan.valid && plan.request==request && !plan.hasRetryState()){id=plan.planId;break;}
+        }
+        mlUnlock(st);
+        return id;
+    }
+    int mlFindTargetSlotLocked(const OriginalLegacySwapRequest *request,bool onWorkLoop) const {
         int slot=-1;
         for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
-            if(ml->plans[i].valid) {
-                anyValid=true;
-                if(ml->plans[i].request==request && slot<0)slot=int(i);
-            }
+            if(ml->plans[i].valid && ml->plans[i].request==request){slot=int(i);break;}
         }
         if(slot<0) {
             for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
@@ -1448,13 +1464,75 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                    (onWorkLoop && mlIsQueuedSwap(candidate.request)))continue;
                 if(candidate.validatedAtUs<bestAt){bestAt=candidate.validatedAtUs;slot=int(i);}
             }
-            if(slot<0){mlUnlock(st);return false;}
+        }
+        return slot;
+    }
+    void mlComputeValStateLocked(LayerCurState outLayers[native_dpu::kMaxLayers],uint32_t *outBg,int excludeSlot) const {
+        const bool useNext=(ml->latchCanceled && latchRequest!=nullptr);
+        for(unsigned l=0;l<native_dpu::kMaxLayers;++l)outLayers[l]=useNext?ml->nextLayerState[l]:ml->curLayerState[l];
+        *outBg=useNext?ml->nextBackground:ml->curBackground;
+        uint64_t lastSeq=0u;
+        for(unsigned step=0;step<MultiLayerState::kPlanSlots;++step) {
+            int best=-1;
+            uint64_t bestSeq=UINT64_MAX;
+            for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
+                if(int(i)==excludeSlot)continue;
+                if(ml->plans[i].valid && !ml->plans[i].terminalFailure &&
+                   ml->plans[i].seq>lastSeq && ml->plans[i].seq<bestSeq) {
+                    bestSeq=ml->plans[i].seq;
+                    best=int(i);
+                }
+            }
+            if(best<0)break;
+            const ValidatedPlan &plan=ml->plans[best];
+            if(plan.bgUpdated)*outBg=plan.background;
+            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                const MultiLayerLayerPlan &lp=plan.layers[l];
+                if(!lp.updated)continue;
+                if(lp.active) {
+                    outLayers[l]={true,lp.format,lp.transfer,
+                        lp.ubwc.active?lp.ubwc.pixelPitch:lp.stride,lp.geom,lp.video,lp.ubwc};
+                } else {
+                    outLayers[l]={};
+                }
+            }
+            lastSeq=bestSeq;
+        }
+    }
+    bool mlStoreValidatedPlan(const OriginalLegacySwapRequest *request,const ValidatedPlan &plan,
+                              bool onWorkLoop=false,bool insertAtHead=false,
+                              uint64_t expectedValEpoch=0u,bool checkValEpoch=false,
+                              bool checkVictim=false,int expectedExcludeSlot=-1,uint64_t expectedExcludeId=0u,
+                              bool *outEpochStale=nullptr) {
+        if(outEpochStale)*outEpochStale=false;
+        if(!ml || !request)return false;
+        if(onWorkLoop)mlPruneStaleValidated();
+        const uint64_t us=nowUs(),mt=mach_absolute_time();
+        const IOInterruptState st=mlLock();
+        if(checkValEpoch && expectedValEpoch!=ml->valEpoch) {
+            if(outEpochStale)*outEpochStale=true;
+            mlUnlock(st);
+            return false;
+        }
+        const int slot=mlFindTargetSlotLocked(request,onWorkLoop);
+        if(slot<0){mlUnlock(st);return false;}
+        const bool replacedOrEvicted=ml->plans[slot].valid;
+        if(checkVictim) {
+            const bool victimMatch=replacedOrEvicted
+                ? (slot==expectedExcludeSlot && ml->plans[slot].planId==expectedExcludeId)
+                : (expectedExcludeSlot<0);
+            if(!victimMatch) {
+                if(outEpochStale)*outEpochStale=true;
+                mlUnlock(st);
+                return false;
+            }
         }
         ValidatedPlan stored=plan;
         stored.request=request;
         stored.validatedAtUs=us;
         stored.validatedAtMach=mt;
         stored.traceReqId=0;
+        stored.planId=++ml->nextPlanId;
         // A matching address can be a revalidation or a recycled request.
         // Only the gated path can establish that the family still owns it.
         stored.retrySince=ml->plans[slot].request==request?ml->plans[slot].retrySince:0;
@@ -1462,25 +1540,69 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         for(unsigned i=0;i<8;++i)if(validated[i]==request && !stored.retrySince)
             stored.retrySince=validatedRetrySince[i];
         if(!onWorkLoop && stored.hasRetryState()){mlUnlock(st);return false;}
-        stored.seq=++ml->nextPlanSeq;
+        if(insertAtHead) {
+            uint64_t minSeq=UINT64_MAX;
+            uint64_t maxSeq=0u;
+            for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
+                if(int(i)==slot || !ml->plans[i].valid)continue;
+                if(ml->plans[i].seq<minSeq)minSeq=ml->plans[i].seq;
+                if(ml->plans[i].seq>maxSeq)maxSeq=ml->plans[i].seq;
+            }
+            if(minSeq==UINT64_MAX) {
+                stored.seq=++ml->nextPlanSeq;
+            } else if(minSeq>1u) {
+                stored.seq=minSeq-1u;
+            } else {
+                for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
+                    if(int(i)!=slot && ml->plans[i].valid)++ml->plans[i].seq;
+                }
+                if(maxSeq+1u>ml->nextPlanSeq)ml->nextPlanSeq=maxSeq+1u;
+                stored.seq=1u;
+            }
+        } else {
+            stored.seq=++ml->nextPlanSeq;
+        }
         stored.valid=true;
         ml->plans[slot]=stored;
-        if(!updateValOnlyIfEmpty || !anyValid)mlApplyPlanToValStateLocked(stored,false);
+        if(insertAtHead || replacedOrEvicted)mlSyncValidatedStateLocked();
+        else {
+            mlApplyPlanToValStateLocked(stored,true);
+            ++ml->valEpoch;
+        }
         mlUnlock(st);
         return true;
     }
-    bool mlCacheValidation(const OriginalLegacySwapRequest *request,ValidatedPlan &plan) {
-        if(mlStoreValidatedPlan(request,plan))return true;
+    bool mlCacheValidation(const OriginalLegacySwapRequest *request,ValidatedPlan &plan,
+                           uint64_t expectedValEpoch,bool checkVictim,int expectedExcludeSlot,
+                           uint64_t expectedExcludeId,bool *outEpochStale=nullptr) {
+        bool stale=false;
+        if(mlStoreValidatedPlan(request,plan,false,false,expectedValEpoch,true,
+                                checkVictim,expectedExcludeSlot,expectedExcludeId,&stale))return true;
+        if(stale){if(outEpochStale)*outEpochStale=true;return false;}
         // A protected match or a full cache needs a family queue walk. Drop
         // the plan lock before taking the work-loop gate, then retry once.
         IOWorkLoop *loop=getWorkLoop();
         if(!loop)return false;
+        struct CacheArgs {
+            const ValidatedPlan *plan;
+            uint64_t expectedValEpoch;
+            bool checkVictim;
+            int expectedExcludeSlot;
+            uint64_t expectedExcludeId;
+            bool stale;
+        } args{&plan,expectedValEpoch,checkVictim,expectedExcludeSlot,expectedExcludeId,false};
         plan.request=request;
-        return loop->runAction([](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
+        const IOReturn ret=loop->runAction([](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
             auto *d=static_cast<NativeLegacyDisplay *>(owner);
-            const auto &p=*static_cast<const ValidatedPlan *>(arg);
-            return d->mlStoreValidatedPlan(p.request,p,true)?kIOReturnSuccess:kIOReturnNotReady;
-        },this,&plan)==kIOReturnSuccess;
+            auto *a=static_cast<CacheArgs *>(arg);
+            return d->mlStoreValidatedPlan(a->plan->request,*a->plan,true,false,
+                                           a->expectedValEpoch,true,
+                                           a->checkVictim,a->expectedExcludeSlot,a->expectedExcludeId,
+                                           &a->stale)
+                ?kIOReturnSuccess:kIOReturnNotReady;
+        },this,&args);
+        if(outEpochStale)*outEpochStale=args.stale;
+        return ret==kIOReturnSuccess;
     }
     bool mlCopyValidatedPlan(const OriginalLegacySwapRequest *request,ValidatedPlan *out) const {
         if(!ml || !request || !out)return false;
@@ -1497,24 +1619,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return found;
     }
     void mlSyncValidatedStateLocked() {
-        for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->curLayerState[l];
-        ml->valBackground=ml->curBackground;
-        // Replay any remaining queued plans in validation order so failed/pruned/fallback swaps never
-        // leave stale unlatched layer/UBWC state in valLayerState while later queued swaps remain valid.
-        uint64_t lastSeq=0u;
-        for(unsigned step=0;step<MultiLayerState::kPlanSlots;++step) {
-            int best=-1;
-            uint64_t bestSeq=UINT64_MAX;
-            for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
-                if(ml->plans[i].valid && ml->plans[i].seq>lastSeq && ml->plans[i].seq<bestSeq) {
-                    bestSeq=ml->plans[i].seq;
-                    best=int(i);
-                }
-            }
-            if(best<0)break;
-            mlApplyPlanToValStateLocked(ml->plans[best],true);
-            lastSeq=bestSeq;
-        }
+        mlComputeValStateLocked(ml->valLayerState,&ml->valBackground,-1);
+        ++ml->valEpoch;
     }
     void mlSyncValidatedState() {
         if(!ml)return;
@@ -1544,7 +1650,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(ml->activeRequest==request)ml->activeRequest=nullptr;
         untake(request);
         removeValidated(request);
-        if(!mlValidatedCount())mlSyncValidatedState();
+        mlSyncValidatedState();
     }
     void rememberFailedRetirement(const OriginalLegacySwapRequest *request) {
         if(!ml || !mlIsQueuedSwap(request)){removeValidated(request);return;}
@@ -1552,7 +1658,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // and fail this request as soon as the family lets us activate it.
         const IOInterruptState st=mlLock();
         for(auto &plan:ml->plans) {
-            if(plan.valid && plan.request==request){plan.terminalFailure=true;break;}
+            if(plan.valid && plan.request==request){plan.terminalFailure=true;mlSyncValidatedStateLocked();break;}
         }
         mlUnlock(st);
     }
@@ -1595,6 +1701,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void resetMultiLayerStateFields() {
         if(!ml)return;
+        const IOInterruptState st=mlLock();
         for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
             ml->shownSlots[l]=-1;
             ml->pendingSlots[l]=-1;
@@ -1604,6 +1711,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         ml->curBackground=0u;
         ml->nextBackground=0u;
+        ++ml->valEpoch;
+        mlUnlock(st);
         ml->reservedSlotMask=0u;
         ml->allocatingSlotMask=0u;
         ml->pendingHasCounter=false;
@@ -1619,6 +1728,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i)ml->plans[i]={};
         for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->curLayerState[l];
         ml->valBackground=ml->curBackground;
+        ++ml->valEpoch;
         mlUnlock(st);
         for(unsigned l=0;l<native_dpu::kMaxLayers;++l){ml->pendingSlots[l]=-1;ml->stagedSlots[l]=-1;}
         ml->allocatingSlotMask=0u;
@@ -1984,6 +2094,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         ml->fp16Enabled=(caps & native_dpu::kCapFp16Rgha)!=0;
         ml->tenBitEnabled=(caps & native_dpu::kCap10BitL10r)!=0;
         for(auto &plan:ml->plans)if(plan.valid)plan.incompatible=!mlSupportsPlan(plan);
+        ++ml->valEpoch;
         mlUnlock(st);
         ml->haveFrameCounter=false;
         for(auto &mapping:ml->fenceMappings)mapping={};
@@ -1993,6 +2104,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             auto &slot=ml->slots[k];
             if(!slot.surface || isSlotPinned(int(k)))continue;
             withdrawSlotAnchor(displayId,k,slot.anchorPhysical);
+            mlClearSlotAnchor(k);
             slot.backing().release();
             slot={};
         }
@@ -2682,6 +2794,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     mlSyncValidatedState();
                 }
             } else if(ml) {
+                const IOInterruptState mlSt=mlLock();
                 for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
                     const int ps=ml->pendingSlots[l];
                     ml->shownSlots[l]=ps;
@@ -2690,6 +2803,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     if(ps>=0 && ps<int(MultiLayerState::kMaxSlots))submittedAt[ps]=submission;
                 }
                 ml->curBackground=ml->nextBackground;
+                ++ml->valEpoch;
+                mlUnlock(mlSt);
                 if(ml->pendingFullReplacement)ml->recoveryNeedsFullFrame=false;
                 if(!ml->recoveryNeedsFullFrame) {
                     const bool unknown=ml->shownSlots[0]>=0 && !ml->curLayerState[0].active;
@@ -4441,7 +4556,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             ml->latchCanceled=false;
             transferred=false;
             timedKickDeferred=false;
-            if(mlValidatedCount()==0u)mlSyncValidatedState();
+            mlSyncValidatedState();
             kickSwapQueue();
         };
         auto failConfirmation=[&]() {
@@ -4947,6 +5062,7 @@ public:
             if(d->ml) {
                 d->resetMultiLayerOnCancel();
                 d->resetMultiLayerStateFields();
+                d->mlClearAllSlotAnchors();
                 d->mlSyncValidatedState();
             }
             d->publishProtectedScanoutState(ConfirmedScanout::None,true);
@@ -5532,10 +5648,7 @@ public:
         ml->pendingStartCounter=0u;
         bool armedVblankForCounter=false;
         if(nativeDpuBackendHasV2(b.ops) && b.ops->frameCounter) {
-            if(backendActive && gopHwVblank && &sheng_dpu_vblank_arm) {
-                sheng_dpu_vblank_arm(true);
-                armedVblankForCounter=true;
-            }
+            if(backendActive)armedVblankForCounter=armVblankFor(vblankRegistration(),true);
             const uint32_t fc=b.ops->frameCounter(b.ops->context);
             if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
         }
@@ -5543,8 +5656,9 @@ public:
            !flipLayers(b,descs,activeCount?ml->maxLayers:0u,plan.background,request,slots)) {
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
-            if(armedVblankForCounter && !vsyncWanted() && !latchRequest && !backendBootConfirmPending && !backendFlipDeferred && &sheng_dpu_vblank_arm) {
-                sheng_dpu_vblank_arm(false);
+            if(armedVblankForCounter && !vsyncWanted() && !latchRequest && !timedKickDeferred &&
+               !backendBootConfirmPending && !backendFlipDeferred) {
+                (void)armVblankFor(vblankRegistration(),false);
             }
             return retry();
         }
@@ -6081,6 +6195,7 @@ public:
         scanReturnRetired(request);
         stat(11);note(6,-1,request);
         removeValidated(request);
+        if(ml && failed)mlSyncValidatedState();
         pendingSwapFailed=failed;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         // Verified against macOS 26C5035r IOMobileFramebuffer.framework: _iomfb_SwapSetTimestamps converts
@@ -6109,7 +6224,7 @@ public:
         pendingSwapAbsTime=0;
         pendingSwapFailed=false;
         if(ml && validatedCount()>8u)mlPruneStaleValidated();
-        if(ml && mlValidatedCount()==0u)mlSyncValidatedState();
+        if(ml && !failed && mlValidatedCount()==0u)mlSyncValidatedState();
         native_legacy_retirement_observed(this);
         return true;
     }
@@ -6199,6 +6314,7 @@ public:
             for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i)ml->plans[i]={};
             for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->nextLayerState[l];
             ml->valBackground=ml->nextBackground;
+            ++ml->valEpoch;
             mlUnlock(st);
             for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->stagedSlots[l]=-1;
             ml->allocatingSlotMask=0u;
@@ -6366,7 +6482,9 @@ public:
     }
 #endif
     bool mlBuildSwapPlan(const OriginalLegacySwapRequest *request,bool useCurrentState,
-                         ValidatedPlan &plan,unsigned &reason,OSObject *&firstSurface,bool recordRejects) {
+                         ValidatedPlan &plan,unsigned &reason,OSObject *&firstSurface,bool recordRejects,
+                         uint64_t *outValEpoch=nullptr,bool *outCheckVictim=nullptr,
+                         int *outExcludeSlot=nullptr,uint64_t *outExcludeId=nullptr) {
         auto bytes=reinterpret_cast<const unsigned char *>(request);
         auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
         firstSurface=nullptr;reason=1;bool accepted=false;
@@ -6384,18 +6502,28 @@ public:
                 reason=3;
                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
                 if(width && height && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
-                    const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
                     LayerCurState prevState[native_dpu::kMaxLayers]={};
                     uint32_t prevBg=0u;
                     const IOInterruptState st=mlLock();
                     const unsigned maxLayers=ml->maxLayers;
                     const bool tenBitEnabled=ml->tenBitEnabled,fp16Enabled=ml->fp16Enabled,yuvEnabled=ml->yuvEnabled;
+                    if(outValEpoch)*outValEpoch=ml->valEpoch;
+                    if(outCheckVictim)*outCheckVictim=!useCurrentState;
+                    if(outExcludeSlot)*outExcludeSlot=-1;
+                    if(outExcludeId)*outExcludeId=0u;
                     if(useCurrentState) {
                         for(unsigned l=0;l<native_dpu::kMaxLayers;++l)prevState[l]=ml->curLayerState[l];
                         prevBg=ml->curBackground;
                     } else {
-                        for(unsigned l=0;l<native_dpu::kMaxLayers;++l)prevState[l]=ml->valLayerState[l];
-                        prevBg=ml->valBackground;
+                        const int targetSlot=mlFindTargetSlotLocked(request,false);
+                        if(targetSlot>=0 && ml->plans[targetSlot].valid) {
+                            if(outExcludeSlot)*outExcludeSlot=targetSlot;
+                            if(outExcludeId)*outExcludeId=ml->plans[targetSlot].planId;
+                            mlComputeValStateLocked(prevState,&prevBg,targetSlot);
+                        } else {
+                            for(unsigned l=0;l<native_dpu::kMaxLayers;++l)prevState[l]=ml->valLayerState[l];
+                            prevBg=ml->valBackground;
+                        }
                     }
                     mlUnlock(st);
                     plan.bgUpdated=(updated & 0x80000000u)!=0u;
@@ -6618,6 +6746,7 @@ public:
                     plan.layers[l].stride=cur.stride;
                     plan.layers[l].geom=cur.geom;
                     plan.layers[l].video=cur.video;
+                    plan.layers[l].ubwc=cur.ubwc;
                     plan.layers[l].scaled=cur.geom.scaled();
                     plan.activeMask|=(1u<<l);
                 }
@@ -6633,11 +6762,13 @@ public:
                         dry[l].active=true;
                         dry[l].format=plan.layers[l].format;
                         dry[l].transfer=plan.layers[l].transfer;
-                        dry[l].stride=plan.layers[l].stride;
+                        dry[l].ubwc=plan.layers[l].ubwc;
+                        dry[l].stride=dry[l].ubwc.active?dry[l].ubwc.pixelPitch:plan.layers[l].stride;
                         dry[l].iova=0x10000000u+l*0x01000000u;
                         dry[l].geom=plan.layers[l].geom;
                         dry[l].video=plan.layers[l].video;
-                        dry[l].mrEligible=!plan.layers[l].video.enabled() && !plan.layers[l].geom.scaled() &&
+                        dry[l].mrEligible=!plan.layers[l].video.enabled() && !dry[l].ubwc.active &&
+                                          !plan.layers[l].geom.scaled() &&
                                           plan.layers[l].format!=native_dpu::kFmtRgba16f &&
                                           plan.layers[l].transfer==0u;
                     }
@@ -6652,8 +6783,20 @@ public:
     bool validateSwapMultiLayer(const OriginalLegacySwapRequest *request) {
         OSObject *firstSurface=nullptr;unsigned reason=1;
         ValidatedPlan plan={};
-        const bool valid=mlBuildSwapPlan(request,false,plan,reason,firstSurface,true);
-        const bool accepted=valid && mlCacheValidation(request,plan);
+        const uint64_t initialSpecId=mlSpeculativeId(request);
+        bool valid=false,accepted=false;
+        for(unsigned attempt=0;attempt<3u;++attempt) {
+            firstSurface=nullptr;reason=1;plan={};
+            uint64_t snapEpoch=0u,excludeId=0u;
+            bool checkVictim=false;
+            int excludeSlot=-1;
+            valid=mlBuildSwapPlan(request,false,plan,reason,firstSurface,attempt==0u,
+                                  &snapEpoch,&checkVictim,&excludeSlot,&excludeId);
+            if(!valid)break;
+            bool epochStale=false;
+            accepted=mlCacheValidation(request,plan,snapEpoch,checkVictim,excludeSlot,excludeId,&epochStale);
+            if(accepted || !epochStale)break;
+        }
         if(accepted) {
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
             handOffConsole();
@@ -6662,8 +6805,10 @@ public:
             else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;if(!panelPowerOff){if(wasBlanked)standbyRequested=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);resumeSuspendedConfirmation();}}
             stat(0);note(1,-1,request);
             const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
-        } else if(valid)reason=2;
-        else mlRemoveValidated(request,true);
+        } else if(valid) {
+            reason=2;
+            mlRemoveValidatedIfId(request,initialSpecId,true);
+        } else mlRemoveValidated(request,true);
         native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);
         return accepted;
     }

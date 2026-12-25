@@ -645,6 +645,7 @@ struct Display {
         LayerMapping fenceMappings[native_dpu::kMaxLayers] = {};
         static constexpr unsigned kMaxSlots = native_dpu::kMaxDirectSlots;
         uint32_t slotMask = native_dpu::kDefaultSlotMask1Layer;
+        uint64_t valEpoch = 0;
         uint32_t allocatingSlotMask = 0, reservedSlotMask = 0;
         int shownSlots[native_dpu::kMaxLayers] = {-1, -1, -1, -1};
         int pendingSlots[native_dpu::kMaxLayers] = {-1, -1, -1, -1};
@@ -666,7 +667,11 @@ struct Display {
     unsigned mlValidatedCount() const { return 0; }
     unsigned validatedCount() const { unsigned c = 0; for (auto *e : validated) if (e) ++c; return c; }
     void mlPruneStaleValidated() {}
+    void mlSyncValidatedStateLocked() {}
     void mlSyncValidatedState() {}
+    void mlSetSlotAnchor(unsigned, const OSObject *, const IOMemoryDescriptor *, uint64_t) {}
+    void mlClearSlotAnchor(unsigned) {}
+    void mlClearAllSlotAnchors() {}
     bool isSlotPinned(int k) const {
         if (k < 0) return false;
         if (snapshotPin.isPinnedSlot(k) || (unconfirmedSlotMask & (1u << unsigned(k)))) return true;
