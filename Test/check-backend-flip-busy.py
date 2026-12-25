@@ -136,6 +136,9 @@ extern "C" void native_adreno_scanout_released(void) { __atomic_fetch_add(&gScan
 '''
 
 WEAK_SYMS_PRESENT_CPP = WEAK_SYMS_COMMON + r'''
+extern "C" void native_dpu_clear_scanout_slot_if_matches(unsigned slot, uint64_t anchor) {
+    if (slot < 4 && gScanoutSlots[slot] == anchor) gScanoutSlots[slot] = 0;
+}
 extern "C" bool sheng_display_standby_mmio_ready(void) {
     if (__atomic_load_n(&gTestMmioReady, __ATOMIC_ACQUIRE) == 0u) return false;
     if (__atomic_load_n(&gStandbyGatesMmio, __ATOMIC_ACQUIRE) != 0u &&
@@ -241,6 +244,7 @@ extern "C" void sheng_display_standby_notify(bool wantOff) __attribute__((weak_i
 extern "C" void sheng_dpu_vblank_arm(bool) __attribute__((weak_import));
 extern "C" bool gVblankArmed;
 extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint64_t val) __attribute__((weak_import));
+extern "C" void native_dpu_clear_scanout_slot_if_matches(unsigned slot, uint64_t anchor) __attribute__((weak_import));
 extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));
 extern "C" void native_adreno_scanout_released(void) __attribute__((weak_import));
 extern "C" uint64_t gNow = 1000000000ull, gWaitDuration = 0;
@@ -635,7 +639,7 @@ struct Display {
     IOInterruptState mlLock() const { return 0; }
     void mlUnlock(IOInterruptState) const {}
     struct MultiLayerState {
-        struct Plan { bool valid; const OriginalLegacySwapRequest *request; uint64_t retrySince; } plans[32] = {};
+        struct Plan { bool valid; const OriginalLegacySwapRequest *request; uint64_t retrySince; bool terminalFailure; } plans[32] = {};
         bool ubwcEnabled = true;
         uint64_t ubwcCaps = native_dpu::kCapUbwcCompanion | native_dpu::kCapUbwcDirect;
         LayerMapping fenceMappings[native_dpu::kMaxLayers] = {};
@@ -1339,6 +1343,11 @@ static void testStopAndStartDirectProtectionAndAsleepStart() {
     Display d; resetEnv(d, true);
     d.shownSlot = 1; d.pendingSlot = 2; d.backendOwned = true;
     gScanoutSlots[0] = 10; gScanoutSlots[1] = 11; gScanoutSlots[2] = 12; gScanoutSlots[3] = 13;
+    for (unsigned k : {0u, 3u}) {
+        d.directSlots[k].surface = &gSurf;
+        d.directSlots[k].anchorPhysical = gScanoutSlots[k];
+        gMappedSlotOwner[k] = d.displayId;
+    }
     gB.unlatched = true; // directToBoot() cannot confirm immediate boot
     d.runProductionStopRevoke();
     assert(gB.stopCalls == 1);
@@ -1380,8 +1389,14 @@ static void testStopAndStartDirectProtectionAndAsleepStart() {
     resetEnv(d, true);
     d.directBoot = true; d.shownSlot = -1; d.pendingSlot = -1;
     d.directSlots[1].surface = &gSurf; d.directSlots[1].anchorPhysical = 0x180001000ull;
+    gMappedSlotOwner[1] = d.displayId;
+    gScanoutSlots[1] = d.directSlots[1].anchorPhysical;
+    gScanoutSlots[0] = 0x181001000ull; // no local surface
+    d.directSlots[2].surface = &gSurf; d.directSlots[2].anchorPhysical = gScanoutSlots[2] = 0x182001000ull;
+    gMappedSlotOwner[2] = d.displayId + 1;
     d.runProductionStopRevoke();
     assert(gB.stopCalls == 1 && !d.directBoot && gScanoutSlots[1] == 0);
+    assert(gScanoutSlots[0] == 0x181001000ull && gScanoutSlots[2] == 0x182001000ull);
     d.runProductionStartDirectInit();
     assert(gScanoutSlots[1] == 0x180001000ull); // I2 + R6-M2 64-bit republished!
     assert(!d.directBoot);                       // B4 forces fresh boot flip on restart!
@@ -4086,7 +4101,7 @@ static void testDirectRestart() {
         Timer::next = &timer;
         d.startDirect();
         auto *pages = d.directPages;
-        assert(pages && d.directPagesCap == 8192 && d.mdp == d.regs);
+        assert(pages && d.directPagesCap == native_dpu::kMaxSlotPages && d.mdp == d.regs);
         assert(regsMap.refs == 2 && d.loop.adds == 1);
         d.startDirect();
         assert(d.directPages == pages && d.loop.adds == 1 && regsMap.refs == 2);

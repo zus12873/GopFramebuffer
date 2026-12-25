@@ -69,6 +69,9 @@ void testFetchLayout()
     LayerDesc v1[1] = {v0[0]};
     v1[0].iova = 0x14000000U;
     assert(FetchLayout::fromLayers(v0, 1).matches(FetchLayout::fromLayers(v1, 1)));
+    v1[0].video.bytes += 64;
+    assert(!FetchLayout::fromLayers(v0, 1).matches(FetchLayout::fromLayers(v1, 1)));
+    v1[0].video.bytes = v0[0].video.bytes;
     v1[0].video.uvBase = 2077696;
     assert(!FetchLayout::fromLayers(v0, 1).matches(FetchLayout::fromLayers(v1, 1)));
     v1[0].video.uvBase = 2073600;
@@ -108,6 +111,24 @@ void testVideoValidation()
     };
     assert(validateVideo(kFmtP010Full, g, p010, 8000000ULL, 2020U, info));
     assert(info.enabled() && info.tenBit && info.fullRange && info.matrix == 2020U);
+
+    // A complete final pitch is required even when its visible samples fit.
+    const Geometry padded{0, 0, 64, 4, 0, 0, 64, 4};
+    for (uint64_t bpp : {1ULL, 2ULL}) {
+        const auto format = bpp == 1 ? kFmtNv12Video : kFmtP010Video;
+        VideoPlane planes[2] = {
+            {0, 128 * bpp, 64, 4, bpp, 512 * bpp},
+            {512 * bpp, 128 * bpp, 32, 2, 2 * bpp, 192 * bpp},
+        };
+        assert(!validateVideo(format, padded, planes, 704 * bpp, 709, info));
+        assert(!validateVideo(format, padded, planes, 768 * bpp, 709, info));
+        planes[1].size = 256 * bpp;
+        assert(!validateVideo(format, padded, planes, 704 * bpp, 709, info));
+        assert(validateVideo(format, padded, planes, 768 * bpp, 709, info));
+        assert(info.bytes == 768 * bpp);
+        planes[0].size = 448 * bpp;
+        assert(!validateVideo(format, padded, planes, 768 * bpp, 709, info));
+    }
 
     // Odd coordinates or bad matrix refused.
     Geometry odd = g; odd.sx = 1;

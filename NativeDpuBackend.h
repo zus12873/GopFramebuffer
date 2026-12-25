@@ -123,7 +123,7 @@ inline bool validateVideo(uint32_t format, const Geometry &g, const VideoPlane (
         if (p.element != sample || p.width < w || p.height < h || (p.row & 15ULL) ||
             (p.offset & 63ULL) || p.row > 65535ULL || w * sample > p.row ||
             p.offset < end || p.offset >= bytes || !p.size || p.size > bytes - p.offset ||
-            (h - 1ULL) * p.row + w * sample > p.size)
+            h * p.row > p.size)
             return false;
         end = p.offset + p.size;
     }
@@ -208,7 +208,7 @@ struct FetchLayout {
             if (a.enabled() != b.enabled() ||
                 (a.enabled() && (a.yBase != b.yBase || a.uvBase != b.uvBase ||
                                  a.yPitch != b.yPitch || a.uvPitch != b.uvPitch ||
-                                 a.matrix != b.matrix || a.tenBit != b.tenBit ||
+                                 a.bytes != b.bytes || a.matrix != b.matrix || a.tenBit != b.tenBit ||
                                  a.fullRange != b.fullRange || a.transfer != b.transfer)))
                 return false;
         }
