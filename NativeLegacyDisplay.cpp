@@ -1825,7 +1825,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         return true;
     }
-    LayerCurState legacyLayerState(int slot,uint32_t stride) const {
+    LayerCurState legacyLayerState(int slot,uint32_t stride) {
         // Only full-screen 1:1 BGRA reaches the legacy direct path. Verify
         // the retained surface still describes the fetch we actually armed.
         if(slot<0 || unsigned(slot)>=kDirectSlots || !stride)return {};
