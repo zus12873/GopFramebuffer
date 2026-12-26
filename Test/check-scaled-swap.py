@@ -343,7 +343,7 @@ struct Display {
     enum class BootTransition : uint8_t { Confirmed, Deferred, Failed };
     BackendStartStatus ensureBackendStarted() { backendStartDeferred = false; return BackendStartStatus::Active; }
     unsigned resumeCalls = 0;
-    void resumeSuspendedConfirmation() { ++resumeCalls; }
+    void resumeSuspendedConfirmation(bool = false, bool = true) { ++resumeCalls; }
     bool panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = true, bootCallerResuming = false;
     bool publishProtectedScanoutState(bool = false) const { return true; }
     bool prepareHeadForResume(bool *fastBlank = nullptr, bool = true) { if (fastBlank) *fastBlank = false; return !panelPowerOff; }

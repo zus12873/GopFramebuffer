@@ -110,7 +110,7 @@ static constexpr unsigned kRequestRect0 = 17, kRequestRect1 = 81;
 static constexpr unsigned kRequestMasks = 1144, kRequestOptions = 1156, kRequestDims = 1168;
 static constexpr unsigned kRequestSurfaces = 3336;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-static constexpr unsigned kRequestSwapInfoA = 1200;
+static constexpr unsigned kRequestSwapInfoA = 1200, kRequestSwapInfoB = 1208;
 static uint32_t native_legacy_frame_lag[8];
 static uint64_t mach_continuous_time() { return 0; }
 #endif
@@ -247,7 +247,7 @@ static uint32_t native_legacy_swapstat[16];
 static uint32_t native_legacy_direct[14];
 static uint64_t native_legacy_e1_stats[16];
 static uint32_t native_legacy_panel_off;
-static volatile uint32_t sheng_system_sleeping = 0;
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak)) = 0;
 static bool gPanelBlanked = false;
 static const NativeDpuBackendOps *gDpuBackendOps = nullptr;
 static uint64_t gDpuBackendGen = 1;
@@ -754,7 +754,7 @@ struct Display : OSObject {
     bool presentNotDue(const OriginalLegacySwapRequest *) const { return false; }
     unsigned blankReconciliations = 0;
     void reconcileBlankStandbyAfter(const OriginalLegacySwapRequest *) { ++blankReconciliations; }
-    void resumeSuspendedConfirmation() {}
+    void resumeSuspendedConfirmation(bool = false, bool = true) {}
     void consumePendingQueueKick() { pendingQueueKick = false; kickSwapQueue(); }
     void parkPendingKickIfWork() { pendingQueueKick = true; }
     void untake(const OriginalLegacySwapRequest *) {}

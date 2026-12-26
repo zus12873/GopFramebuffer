@@ -158,6 +158,8 @@ struct Display {
     unsigned waits = 0, passed = 0;
     void disarmFenceWatch() { fenceWatchArmed = false; }
     void clearStaged() {}
+    uint64_t suspendedPollArmed = 0;
+    void clearSleepParkDeadline() {}
     void resetMultiLayerOnCancel() {}
     void cancelBackendCommit() {}
     void publishProtectedScanoutState(bool = false) const {}

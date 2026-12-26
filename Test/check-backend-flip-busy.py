@@ -175,7 +175,7 @@ static constexpr IOReturn kIOReturnNoMemory = -536870211;
 static constexpr IOReturn kIOReturnNotReady = -536870184;
 static constexpr IOReturn kIOReturnUnsupported = -536870201;
 static constexpr uint32_t kIOMapInhibitCache = 8, kIOMapAnywhere = 1, kIOMapReadOnly = 2, kIOMapCopybackCache = 4;
-static constexpr unsigned kRequestRect0 = 17, kRequestRect1 = 81;
+static constexpr unsigned kRequestRect0 = 17, kRequestRect1 = 81, kRequestMasks = 1144;
 static constexpr unsigned kRequestDropReasons = 1136;
 static constexpr unsigned kRequestSurfaces = 3336;
 static constexpr unsigned kRequestSwapInfoA = 0, kRequestSwapInfoB = 8;
@@ -557,7 +557,10 @@ static std::function<void()> beforeReaderAnnouncement, afterAcceptance, afterSto
 struct Timer : OSObject {
     static Timer *next;
     template<class... Args> static Timer *timerEventSource(Args...) { return next; }
-    unsigned arms = 0, lastUs = 0, cancels = 0; void cancelTimeout() { ++cancels; } void setTimeoutUS(unsigned us) { ++arms; lastUs = us; } void wakeAtTime(uint64_t) { ++arms; } };
+    unsigned arms = 0, lastUs = 0, cancels = 0; uint64_t due = 0;
+    void cancelTimeout() { ++cancels; due = 0; }
+    void setTimeoutUS(unsigned us) { ++arms; lastUs = us; due = gNow + uint64_t(us) * 1000ull; }
+    void wakeAtTime(uint64_t when) { ++arms; due = when; } };
 Timer *Timer::next = nullptr;
 using IOTimerEventSource = Timer;
 struct IOWorkLoop {
@@ -756,7 +759,7 @@ struct Display {
     bool isValidated(const OriginalLegacySwapRequest *r) const { if (!r) return false; for (auto *e : validated) if (e == r) return true; return false; }
     void validate(const OriginalLegacySwapRequest *r, bool isBlank = false) {
         if (isBlank) { gPanelBlanked = true; __atomic_store_n(&native_legacy_panel_off, 1u, __ATOMIC_RELEASE); }
-        else { const bool wb = gPanelBlanked; gPanelBlanked = false; if (!panelPowerOff) { if (wb) standbyRequested = false; __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE); if (wb) sheng_display_standby_notify(false); resumeSuspendedConfirmation(); } }
+        else { const bool wb = gPanelBlanked; gPanelBlanked = false; if (!panelPowerOff) { if (wb) standbyRequested = false; __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE); if (wb) sheng_display_standby_notify(false); resumeSuspendedConfirmation(false, false); } }
         for (unsigned i = 0; i < 8; ++i) if (!validated[i]) { validated[i] = r; validatedRetrySince[i] = 0; return; }
     }
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
@@ -932,6 +935,8 @@ static void resetEnv(Display &d, bool withBackend = true, bool start = true) {
     gBootMem = {}; gBootMem.cls = "IOMemoryDescriptor"; gBootMem.len = sizeof(gBootBuf);
     gBootMem.mapObj.va = gBootBuf; gBootMem.mapObj.pa = 0xb8000000ull; gBootMem.mapObj.len = sizeof(gBootBuf);
     gConsoleVideo = {0xb8000000ull, 400, 100, 50, 32, 0};
+    d.clearSleepParkDeadline(); d.suspendedPollArmed = false;
+    d.timer.due = 0; d.fenceTimerObj.due = 0; d.copyWakeTimer.due = 0;
     gB = {}; gB2 = {};
     gOps = {}; gOps.abiVersion = native_dpu::kBackendAbiVersion; gOps.structSize = sizeof(NativeDpuBackendOps); gOps.context = &gB; gOps.start = bkStart; gOps.canScanout = bkCan; gOps.present = bkPresent; gOps.pollLatched = bkPoll; gOps.scanoutReleased = bkReleased; gOps.stop = bkStop; gOps.querySurfaceFences = bkQueryFences; gOps.scanoutBusy = bkScanoutBusy;
     gOps2 = {}; gOps2.abiVersion = native_dpu::kBackendAbiVersion; gOps2.structSize = sizeof(NativeDpuBackendOps); gOps2.context = &gB2; gOps2.start = bkStart; gOps2.canScanout = bkCan; gOps2.present = bkPresent; gOps2.pollLatched = bkPoll; gOps2.scanoutReleased = bkReleased; gOps2.stop = bkStop; gOps2.querySurfaceFences = bkQueryFences; gOps2.scanoutBusy = bkScanoutBusy;
@@ -1961,7 +1966,7 @@ static void testRound7UnifiedStateMachinesAndInvariants() {
     // PM-on returns while MMIO readiness is STILL false -> wakeTimer armed!
     const unsigned wtBefore = d.copyWakeTimer.arms;
     d.applyPowerStateLocked(1);
-    assert(d.pendingQueueKick && d.copyWakeTimer.arms > wtBefore && d.copyWakeTimer.lastUs == 10000 && gCompleted.empty());
+    assert(d.pendingQueueKick && wtBefore > 0 && d.copyWakeTimer.due == gNow + 10000000ull && d.copyWakeTimer.lastUs == 10000 && gCompleted.empty());
     // R9-I8: Readiness later becomes true and wakeTimer fires resumeSuspendedConfirmation()
     // WITHOUT any manual displayAwakeConfirmed assignment -> swap completes!
     if (&sheng_display_standby_mmio_ready) __atomic_store_n(&gTestMmioReady, 1u, __ATOMIC_RELEASE);
@@ -4052,6 +4057,238 @@ static void testAbsoluteDeadlines() {
     }
     assert(d.latchRequest == &r && gB.presentCalls == 1);
     std::puts("PASS confirmation and boot submission deadlines, parked request expiry and address reuse");
+
+    // Dedicated sleep-park deadline: validated head expires at 50 ms with explicit 10 ms poll rearming.
+    resetEnv(d);
+    OriginalLegacySwapRequest rSleep, rSleep2;
+    setupSwap(rSleep, &gSurf, 503);
+    setupSwap(rSleep2, &gSurf, 504);
+    d.queue = {&rSleep, &rSleep2};
+    d.validate(&rSleep);
+    d.validate(&rSleep2);
+    __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+    gWakeResult = false; // match real ShengDisplayStandby SHENG_DISP_WAIT_SKIP_FLIP during platform sleep
+    const unsigned armsSleep0 = d.timer.arms;
+    d.kickSwapQueue(); // rSleep fails immediately via waitDisplayAwake()==false; rSleep2 parks with dedicated sleepParkSince.
+    assert(gCompleted.size() == 1 && gCompleted[0] == &rSleep && gCompletedTimes[0] == 0);
+    assert(d.pendingQueueKick && d.sleepParkKey.request == &rSleep2 && d.sleepParkSince != 0 && d.reslotSince(&rSleep2) == 0);
+    assert(d.timer.arms > armsSleep0 && d.timer.lastUs == 10000 && d.timer.due == gNow + 10000000ull);
+    const unsigned armsSleep1 = d.timer.arms;
+    gNow += 49000000ull; d.latchTick();
+    assert(d.pendingQueueKick && gCompleted.size() == 1 && d.timer.arms > armsSleep1 && d.timer.lastUs == 10000 && d.timer.due == gNow + 10000000ull);
+    gNow += 1000000ull; d.latchTick();
+    assert(!d.pendingQueueKick && !d.sleepParkKey.request && !d.sleepParkSince);
+    assert(gCompleted.size() == 2 && gCompleted[1] == &rSleep2 && gCompletedTimes[1] == 0);
+    __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+
+    // Unvalidated / evicted queue head still expires at 50 ms during platform sleep;
+    // repeated validations (including when poll is overdue!) must NOT replace or starve the armed poll timer.
+    resetEnv(d);
+    setupSwap(rSleep, &gSurf, 505);
+    d.queue = {&rSleep};
+    assert(!d.isValidated(&rSleep));
+    __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+    gWakeResult = false;
+    const unsigned armsEvict0 = d.timer.arms;
+    d.parkPendingKickIfWork();
+    const uint64_t initialDue = d.timer.due;
+    assert(d.pendingQueueKick && d.sleepParkKey.request == &rSleep && d.sleepParkSince != 0);
+    assert(d.timer.arms > armsEvict0 && d.timer.lastUs == 10000 && initialDue == gNow + 10000000ull);
+    gNow += 8000000ull;
+    d.resumeSuspendedConfirmation(false, false); // validation before due must NOT push timer.due forward!
+    assert(d.timer.due == initialDue && gCompleted.empty());
+    gNow += 47000000ull; // past 50 ms AND overdue past initialDue (10 ms) before callback delivery
+    d.resumeSuspendedConfirmation(false, false); // allowExpire=false defers retirement AND keeps overdue poll armed!
+    assert(gCompleted.empty() && d.pendingQueueKick && d.sleepParkKey.request == &rSleep && d.timer.due == initialDue && d.suspendedPollArmed);
+    d.latchTick(); // On-gate timer tick delivers overdue poll and retires cleanly.
+    assert(!d.pendingQueueKick && !d.sleepParkKey.request && !d.sleepParkSince && !d.suspendedPollArmed);
+    assert(gCompleted.size() == 1 && gCompleted[0] == &rSleep && gCompletedTimes[0] == 0);
+    __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+
+    // Forced directToBoot() failure cancels latchTimer and MUST clear suspendedPollArmed so later parking rearms cleanly.
+    resetEnv(d, true);
+    setupSwap(rSleep, nullptr, 513);
+    d.queue = {&rSleep};
+    d.validate(&rSleep, true);
+    d.directOn = true; d.directBoot = false;
+    d.reslotSince(&rSleep, gNow);
+    gNow += 50000000ull;
+    d.armSuspendedConfirmPoll();
+    const unsigned cancelsBoot = d.timer.cancels;
+    assert(d.directToBoot(&rSleep, Display::BootCaller::Blank) == Display::BootTransition::Failed);
+    assert(d.timer.cancels == cancelsBoot + 1 && !d.suspendedPollArmed && !d.timer.due);
+    d.pendingQueueKick = true;
+    d.ensurePendingConfirmArmed();
+    assert(d.suspendedPollArmed && d.timer.due == gNow + 10000000ull);
+
+    // Mutable GPU completion mask (kRequestMasks+4) must NOT reset sleepParkSince,
+    // while address reuse with a changed layer-1 rect MUST get a fresh 50 ms deadline.
+    resetEnv(d);
+    setupSwap(rSleep, &gSurf, 509);
+    { uint32_t updated = 3u, done = 0u, bg = 0u;
+      std::memcpy(rSleep.raw + kRequestMasks, &updated, 4);
+      std::memcpy(rSleep.raw + kRequestMasks + 4, &done, 4);
+      std::memcpy(rSleep.raw + kRequestMasks + 8, &bg, 4); }
+    d.queue = {&rSleep};
+    __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+    gWakeResult = false;
+    d.parkPendingKickIfWork();
+    const uint64_t origSince = d.sleepParkSince;
+    for (int i = 0; i < 4; ++i) { gNow = d.timer.due; d.latchTick(); } // t = 40 ms
+    assert(gCompleted.empty() && d.sleepParkSince == origSince);
+    { uint32_t done = 1u; std::memcpy(rSleep.raw + kRequestMasks + 4, &done, 4); }
+    gNow = d.timer.due; d.latchTick(); // t = 50 ms: completion bit mutation must NOT extend deadline!
+    assert(gCompleted.size() == 1 && gCompleted[0] == &rSleep && gCompletedTimes[0] == 0);
+    // Layer-1 rect change on reused address resets countdown cleanly.
+    resetEnv(d);
+    setupSwap(rSleep, &gSurf, 515);
+    d.queue = {&rSleep};
+    __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+    gWakeResult = false;
+    d.parkPendingKickIfWork();
+    for (int i = 0; i < 4; ++i) { gNow = d.timer.due; d.latchTick(); } // t = 40 ms
+    assert(gCompleted.empty() && d.sleepParkSince != 0);
+    d.queue.clear();
+    { uint32_t l1Rect[4] = {10, 20, 30, 40}; std::memcpy(rSleep.raw + kRequestRect0 + 16, l1Rect, 16); }
+    d.queue = {&rSleep};
+    d.parkPendingKickIfWork();
+    gNow = d.timer.due; d.latchTick(); // 50 ms since old request, only 10 ms since reused layer-1 request
+    assert(gCompleted.empty() && d.sleepParkSince != 0);
+    for (int i = 0; i < 4; ++i) { gNow = d.timer.due; d.latchTick(); }
+    assert(gCompleted.size() == 1 && gCompleted[0] == &rSleep && gCompletedTimes[0] == 0);
+    __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+
+    // WillNotSleep cancellation: sleepParkSince clears without polluting reslotSince(), so a GOP blank submitted at 40 ms
+    // and confirmed at 52 ms succeeds with a non-zero presentation timestamp.
+    resetEnv(d, true);
+    OriginalLegacySwapRequest rBlank;
+    setupSwap(rBlank, nullptr, 506);
+    d.queue = {&rBlank};
+    d.validate(&rBlank, true);
+    __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+    gWakeResult = false;
+    d.parkPendingKickIfWork();
+    assert(d.pendingQueueKick && d.sleepParkKey.request == &rBlank && d.sleepParkSince != 0 && d.reslotSince(&rBlank) == 0);
+    gNow += 35000000ull;
+    __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE); // WillNotSleep
+    gWakeResult = true;
+    d.resumeSuspendedConfirmation(false, false);
+    assert(!d.sleepParkKey.request && !d.sleepParkSince && d.reslotSince(&rBlank) == 0);
+    gNow += 5000000ull; // t = 40 ms
+    d.pendingQueueKick = false;
+    d.kickSwapQueue();
+    assert(d.backendBootConfirmPending && d.reslotSince(&rBlank) == 0);
+    gNow += 12000000ull; // t = 52 ms (> 50 ms after original sleep park)
+    gB.latched = true;
+    d.latchTick();
+    assert(!d.backendBootConfirmPending && gCompleted.size() == 1 && gCompleted[0] == &rBlank && gCompletedTimes[0] != 0);
+
+    // Unready staged fence whose producer never retires expires cleanly at 50 ms during platform sleep;
+    // 200 us fence retries do NOT starve the 10 ms poll timer (including with an active latchRequest).
+    resetEnv(d, true);
+    OriginalLegacySwapRequest rStaged, rLatched;
+    setupSwap(rStaged, &gSurf, 507);
+    setupSwap(rLatched, &gSurf, 511);
+    d.queue = {&rLatched, &rStaged};
+    d.validate(&rLatched);
+    d.validate(&rStaged);
+    d.latchRequest = &rLatched;
+    d.latchStart = gNow;
+    d.stagedRequest = &rStaged;
+    d.stagedSlot = 1;
+    d.stagedReady = false;
+    d.transferred = true;
+    d.fenceFor = &rStaged;
+    d.fenceCaptured = true;
+    d.fenceTarget = 99;
+    gIssued = 99; gRetired = 10; // producer never finishes
+    __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+    gWakeResult = false;
+    d.ensurePendingConfirmArmed();
+    const uint64_t latchPollDue = d.timer.due;
+    assert(latchPollDue == gNow + 10000000ull);
+    for (int i = 0; i < 5; ++i) { gNow += 200000ull; d.fenceTick(); }
+    assert(d.timer.due == latchPollDue); // 200 us fence retries must NOT push poll deadline forward!
+    // Preemption case: expire rLatched at 50 ms while rStaged stays fenced; fenceTimer must be freshly rearmed (gNow + 200 us).
+    d.latchRequest = nullptr;
+    d.sleepParkKey = {}; d.sleepParkSince = 0;
+    d.suspendedPollArmed = false;
+    d.advanceStagedFence();
+    assert(d.sleepParkKey.request == &rLatched && d.sleepParkSince != 0);
+    gNow += 50000000ull;
+    const uint64_t staleFenceDue = d.fenceTimerObj.due;
+    d.fenceTick();
+    assert(gCompleted.size() == 1 && gCompleted[0] == &rLatched && gCompletedTimes[0] == 0);
+    assert(d.stagedRequest == &rStaged && d.fenceFor == &rStaged && d.fenceTimerObj.due == gNow + 200000ull && d.fenceTimerObj.due != staleFenceDue);
+    // Now rStaged is head and expires after another 50 ms if still sleeping (drain the already-overdue poll first).
+    if (d.timer.due <= gNow) d.latchTick();
+    for (int i = 0; i < 4; ++i) { gNow = d.timer.due; d.latchTick(); }
+    assert(d.stagedRequest == &rStaged && d.fenceFor == &rStaged && gCompleted.size() == 1);
+    gNow = d.timer.due; d.latchTick();
+    assert(!d.stagedRequest && !d.fenceFor && !d.sleepParkKey.request && !d.sleepParkSince && !d.transferred);
+    assert(gCompleted.size() == 2 && gCompleted[1] == &rStaged && gCompletedTimes[1] == 0);
+    __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+
+    // Orphaned unready stagedRequest cleans up and advances surviving head (both awake and asleep) or clears empty queue.
+    resetEnv(d, true);
+    setupSwap(rStaged, &gSurf, 512);
+    setupSwap(rLatched, &gSurf, 514);
+    d.queue = {&rLatched};
+    d.validate(&rLatched);
+    d.validate(&rStaged);
+    d.stagedRequest = &rStaged;
+    d.stagedSlot = 1;
+    d.stagedReady = false;
+    d.transferred = true;
+    d.fenceFor = &rStaged;
+    d.advanceStagedFence(); // awake: orphan cleaned, surviving rLatched kicked and submitted!
+    assert(!d.stagedRequest && !d.isValidated(&rStaged) && !d.fenceFor && d.latchRequest == &rLatched);
+    resetEnv(d, true);
+    setupSwap(rStaged, &gSurf, 512);
+    setupSwap(rLatched, &gSurf, 514);
+    d.queue = {&rLatched};
+    d.validate(&rLatched);
+    d.stagedRequest = &rStaged;
+    d.stagedSlot = 1;
+    d.stagedReady = false;
+    d.transferred = true;
+    d.fenceFor = &rStaged;
+    __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+    gWakeResult = false;
+    d.stampSleepParkDeadline(&rStaged);
+    d.advanceStagedFence(); // asleep: stale orphan key replaced by surviving rLatched and poll armed!
+    assert(!d.stagedRequest && !d.fenceFor && !d.transferred && d.pendingQueueKick && d.sleepParkKey.request == &rLatched && d.suspendedPollArmed);
+    __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+    d.queue.clear();
+    d.stagedRequest = &rStaged;
+    d.stagedSlot = 1;
+    d.stagedReady = false;
+    d.transferred = true;
+    d.fenceFor = &rStaged;
+    d.advanceStagedFence();
+    assert(!d.stagedRequest && !d.fenceFor && !d.transferred && !d.sleepParkKey.request && !d.sleepParkSince);
+
+    // Non-sleep standby parking (sheng_system_sleeping==0) must NOT stamp a sleep-park expiry deadline;
+    // entering platform sleep later starts the 50 ms countdown on the next poll.
+    resetEnv(d);
+    setupSwap(rSleep, &gSurf, 508);
+    d.queue = {&rSleep};
+    d.validate(&rSleep);
+    d.standbyRequested = true;
+    d.parkPendingKickIfWork();
+    assert(d.pendingQueueKick && !d.sleepParkKey.request && !d.sleepParkSince && d.reslotSince(&rSleep) == 0);
+    gNow += 60000000ull; d.latchTick();
+    assert(d.pendingQueueKick && gCompleted.empty());
+    __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+    const unsigned armsLate0 = d.timer.arms;
+    d.latchTick();
+    assert(d.pendingQueueKick && d.sleepParkKey.request == &rSleep && d.sleepParkSince != 0 && d.reslotSince(&rSleep) == 0);
+    assert(gCompleted.empty() && d.timer.arms > armsLate0 && d.timer.lastUs == 10000);
+    gNow += 50000000ull; d.latchTick();
+    assert(!d.pendingQueueKick && !d.sleepParkKey.request && !d.sleepParkSince);
+    assert(gCompleted.size() == 1 && gCompleted[0] == &rSleep && gCompletedTimes[0] == 0);
+    __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+    std::puts("PASS dedicated sleep-park expiry (validated, evicted, reuse, WillNotSleep blank, preemption, orphan, no-starvation, non-sleep)");
 }
 
 static void testMappedUbwcSubmission() {
