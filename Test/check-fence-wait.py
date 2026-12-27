@@ -101,6 +101,13 @@ enum { GpuTraceDisplayFence = 22 };
 static unsigned lastReason;
 template<class... Args> static void gpuTraceEvent(unsigned, unsigned, uint64_t, unsigned reason, Args...) { lastReason = reason; }
 struct Phase1Write { Phase1Write() {} ~Phase1Write() {} };
+struct BackendGuard {
+    uint32_t &lock;
+    explicit BackendGuard(uint32_t &l) : lock(l) {
+        while (__atomic_exchange_n(&lock, 1u, __ATOMIC_ACQUIRE) != 0u) {}
+    }
+    ~BackendGuard() { __atomic_store_n(&lock, 0u, __ATOMIC_RELEASE); }
+};
 static void obsInc(unsigned) {}
 struct Timer {
     unsigned delay = 0, polls = 0;
@@ -125,20 +132,38 @@ static bool native_gop_gpu_withdraw(IOService *, void *) { return true; }
 struct Display {
     uint64_t displayId = 1;
     IOService *gpuPresenter = nullptr;
+    void settleGpuDesktop(bool) {}
     void release() {}
     struct UbwcInfo { bool active = false; };
     struct DirectSlot { OSObject *surface = nullptr; IOMemoryDescriptor *memory = nullptr; uint32_t iova = 0; uint64_t used = 0, physical = 0, midPhysical = 0, lastPhysical = 0, anchorPhysical = 0; UbwcInfo ubwc = {}; IOMemoryDescriptor *compMemory = nullptr; uint32_t pages = 0; uint64_t mapGen = 0; uint64_t mappedBackendGen = 0, mappedActivationSeq = 0; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
+    struct FakeMl { bool active = false; } *ml = nullptr;
     const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *gpuBypassRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
+    uint64_t fenceForGen = 0, legacyMetaEpoch = 0;
     bool gpuBypassNext = false, panelPowerOff = false, standbyRequested = false, displayAwakeConfirmed = false;
+    bool backendStartDeferred = false;
     uint64_t validatedRetrySince[8] = {};
+    uint8_t validatedFlags[8] = {};
+    uint32_t legacyValLock = 0;
+    uint64_t validatedGen[8] = {};
+    uint64_t validatedConfirmedTime[8] = {};
+    const OriginalLegacySwapRequest *failedRetireRequest = nullptr;
+    uint8_t failedRetireRetries = 0;
+    bool primarySingletonClaimed = true;
+    uint64_t validatedGenOf(const OriginalLegacySwapRequest *r) const {
+        for (unsigned i = 0; i < 8; ++i) if (validated[i] == r) return validatedGen[i];
+        return 0ull;
+    }
+    uint64_t reslotSince(const OriginalLegacySwapRequest *, uint64_t = 0) { return 0; }
+    bool isBlankIntentAuthorized() const { return true; }
+    bool notifyStandbyLocked(bool off, uint64_t = 0ull) { sheng_display_standby_notify(off); return true; }
     const IOMemoryDescriptor *fenceMemory = nullptr;
     uint64_t fencePhysical = 0, fenceMidPhysical = 0, fenceLastPhysical = 0, fenceMapGen = 0, fenceBackendGen = 0;
     bool fenceUbwcActive = false, fenceUsedBackend = false, fenceCapturedBothRings = false;
     uint64_t validatedAt[8] = {}, validatedAtMach[8] = {}, traceRequestIds[8] = {};
     uint32_t fenceTarget = 0, fenceTarget1 = 0, lastFenceWaitUs = 0;
-    uint64_t fenceSince = 0, vsyncPllAnchor = 0, measuredPeriod = 0, lastConfirmedLatchAbs = 0, pendingSwapTime = 0;
+    uint64_t fenceSince = 0, vsyncPllAnchor = 0, measuredPeriod = 0, lastConfirmedLatchAbs = 0, pendingSwapTime = 0, gpuSubmitWakeCycle = 0;
     int pendingSlot = -1;
     bool fenceCaptured = false, fenceSlow = false, traceGpuComplete = false, gpuRetired = false, transferred = false;
     bool directOn = true, gopSurfaceFence = false, gopFenceIrq = false, e1HaveSurf = false, fenceWatchArmed = false;
@@ -159,8 +184,11 @@ struct Display {
     void disarmFenceWatch() { fenceWatchArmed = false; }
     void clearStaged() {}
     uint64_t suspendedPollArmed = 0;
+    uint64_t latchTimerDeadlineAbs = 0;
     void clearSleepParkDeadline() {}
     void resetMultiLayerOnCancel() {}
+    bool postWakeReplaceRequired = false;
+    void rearmDeferredOrRecoveryLocked(bool) {}
     void cancelBackendCommit() {}
     void publishProtectedScanoutState(bool = false) const {}
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }

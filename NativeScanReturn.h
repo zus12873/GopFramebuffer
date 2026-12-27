@@ -24,33 +24,59 @@ public:
         for (const void *&p : backPages)
             p = nullptr;
         last = nullptr;
+        lastSeq = 0;
         nextTaken = 0;
         nextBack = 0;
     }
 
     // Swap seq was taken showing `page` on direct scanout (kUnchanged: leaves direct scanout alone).
+    // Sequence 0 is reserved as an empty-slot sentinel; callers skip 0 on 64-bit wrap.
     void taken(uint64_t seq, const void *page)
     {
+        if (seq && page && page != kUnchanged) {
+            // A newer presentation taking the same page supersedes any older in-flight
+            // hand-back obligation for that page so delayed retirement cannot double-return it.
+            for (TakenPage &existing : takenPages) {
+                if (existing.seq && existing.page == page && seqLess(existing.seq, seq))
+                    existing.superseded = true;
+            }
+        }
         TakenPage &slot = takenPages[nextTaken++ % kTaken];
-        slot = {seq, page};
+        slot = {seq, page, false};
         if (page != kUnchanged)
             forget(page);
     }
 
     // Swap seq retired: returns the page it hands back to Core Animation, or nullptr.
+    // An out-of-order delayed retirement (seqLess(seq, lastSeq)) must never overwrite `last`
+    // or hand back the newer page currently displayed on hardware; it only releases its own
+    // page if distinct from `last`, not superseded by a newer presentation of the same page,
+    // not already handed back, and not re-taken by a newer in-flight swap.
     const void *retired(uint64_t seq)
     {
         const void *page = kUnknown;
+        bool superseded = false;
         for (TakenPage &slot : takenPages) {
             if (slot.seq == seq && seq) {
                 page = slot.page;
+                superseded = slot.superseded;
                 slot = {};
             }
         }
         if (page == kUnchanged)
             return nullptr;
+        if (seq && last && lastSeq && seqLess(seq, lastSeq)) {
+            if (!page || page == last || superseded || back(page))
+                return nullptr;
+            for (const TakenPage &slot : takenPages)
+                if (slot.seq && seqLess(seq, slot.seq) && slot.page == page)
+                    return nullptr;
+            backPages[nextBack++ % kBack] = page;
+            return page;
+        }
         const void *back = last && page && last != page ? last : nullptr;
         last = page;
+        lastSeq = page ? (!lastSeq || seqLess(lastSeq, seq) ? seq : lastSeq) : 0;
         if (back)
             backPages[nextBack++ % kBack] = back;
         return back;
@@ -60,12 +86,23 @@ public:
     const void *peekRetired(uint64_t seq) const
     {
         const void *page = kUnknown;
+        bool superseded = false;
         for (const TakenPage &slot : takenPages) {
-            if (slot.seq == seq && seq)
+            if (slot.seq == seq && seq) {
                 page = slot.page;
+                superseded = slot.superseded;
+            }
         }
         if (page == kUnchanged)
             return nullptr;
+        if (seq && last && lastSeq && seqLess(seq, lastSeq)) {
+            if (!page || page == last || superseded || back(page))
+                return nullptr;
+            for (const TakenPage &slot : takenPages)
+                if (slot.seq && seqLess(seq, slot.seq) && slot.page == page)
+                    return nullptr;
+            return page;
+        }
         return last && page && last != page ? last : nullptr;
     }
 
@@ -86,9 +123,15 @@ public:
     }
 
 private:
+    static constexpr bool seqLess(uint64_t a, uint64_t b)
+    {
+        return a != b && static_cast<int64_t>(a - b) < 0;
+    }
+
     struct TakenPage {
         uint64_t seq = 0;
         const void *page = nullptr;
+        bool superseded = false;
     };
 
     void forget(const void *page)
@@ -101,6 +144,7 @@ private:
     TakenPage takenPages[kTaken] = {};
     const void *backPages[kBack] = {};
     const void *last = nullptr;
+    uint64_t lastSeq = 0;
     unsigned nextTaken = 0, nextBack = 0;
 };
 

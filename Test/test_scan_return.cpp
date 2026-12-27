@@ -224,6 +224,93 @@ void testPrematureRetireFaultInjection()
         assert(ck.retireAndCheck(3) == nullptr);
         assert(ck.scanTotals[0] == 1 && ck.scanTotals[1] == 1 && ck.scanTotals[2] == 0);
     }
+
+    // M-new-8: Out-of-order delayed confirmed retirement (seq A < seq B after B retired)
+    // must keep lastShown() == page B, never return live page B, and report 0 overlaps.
+    {
+        FakeScanChecker ck;
+        for (unsigned i = 0; i < 3; ++i)
+            ck.directSlots[i] = {&pages[i], 0x30000000u + i * 0x01000000u};
+        ck.directBoot = false;
+        // Frame A displays page 0, confirms, fails activation (not yet retired).
+        ck.scanReturn.taken(1, &pages[0]);
+        ck.shownSlot = 0;
+        ck.vig0ActiveIova = ck.directSlots[0].iova;
+        // Priority frame B displays page 1, confirms, and retires first.
+        ck.scanReturn.taken(2, &pages[1]);
+        ck.shownSlot = 1;
+        ck.vig0ActiveIova = ck.directSlots[1].iova;
+        assert(ck.retireAndCheck(2) == nullptr);
+        assert(ck.scanReturn.lastShown() == &pages[1]);
+        // Delayed confirmed frame A (seq 1 < lastSeq 2) now retires:
+        // peekRetired and retired return superseded page 0 (NOT live page 1), lastShown stays page 1, 0 overlaps.
+        assert(ck.scanReturn.peekRetired(1) == &pages[0]);
+        assert(ck.retireAndCheck(1) == nullptr);
+        assert(ck.scanReturn.lastShown() == &pages[1]);
+        assert(ck.scanReturn.back(&pages[0]) && !ck.scanReturn.back(&pages[1]));
+        assert(ck.scanTotals[2] == 0);
+        // Frame C displays page 2 and retires: hands back page 1 cleanly!
+        ck.scanReturn.taken(3, &pages[2]);
+        ck.shownSlot = 2;
+        ck.vig0ActiveIova = ck.directSlots[2].iova;
+        assert(ck.scanReturn.peekRetired(3) == &pages[1]);
+        assert(ck.retireAndCheck(3) == nullptr);
+        assert(ck.scanReturn.lastShown() == &pages[2]);
+        assert(ck.scanReturn.back(&pages[1]) && ck.scanTotals[2] == 0);
+
+        // Same-page out-of-order retirement (A and B both displayed page 0) returns nullptr, keeps lastShown == page 0.
+        native_display::ScanReturn sr;
+        sr.taken(1, &pages[0]);
+        sr.taken(2, &pages[0]);
+        assert(sr.retired(2) == nullptr && sr.lastShown() == &pages[0]);
+        assert(sr.peekRetired(1) == nullptr);
+        assert(sr.retired(1) == nullptr && sr.lastShown() == &pages[0] && !sr.back(&pages[0]));
+
+        // Re-taken superseded page (A=page0, B=page1 retires, C=page0 in flight) returns nullptr on A's delayed retire.
+        sr.reset();
+        sr.taken(1, &pages[0]);
+        sr.taken(2, &pages[1]);
+        assert(sr.retired(2) == nullptr && sr.lastShown() == &pages[1]);
+        sr.taken(3, &pages[0]);
+        assert(sr.peekRetired(1) == nullptr);
+        assert(sr.retired(1) == nullptr && sr.lastShown() == &pages[1] && !sr.back(&pages[0]));
+
+        // m1: Repeated-page delayed retirement MUST NOT double-return P even after P is
+        // forgotten/re-taken and retired across intervening rotations while A's slot stays live:
+        sr.reset();
+        int extra[10] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+        sr.taken(1, &pages[0]); // A takes P (slot 0, delayed)
+        sr.taken(2, &pages[0]); // B takes P (slot 1, marks slot 0 superseded)
+        assert(sr.retired(2) == nullptr && sr.lastShown() == &pages[0]);
+        sr.taken(3, &pages[1]); // C takes Q (slot 2)
+        assert(sr.retired(3) == &pages[0] && sr.lastShown() == &pages[1] && sr.back(&pages[0]));
+        // Re-taking P forgets P from backPages (`!sr.back(&pages[0])`), then Q/extra rotations advance;
+        // slot 0 remains superseded across all 5 remaining takenPages slots -> A MUST return nullptr!
+        sr.taken(4, &pages[0]);
+        assert(!sr.back(&pages[0]));
+        assert(sr.retired(4) == &pages[1] && sr.lastShown() == &pages[0]);
+        for (unsigned k = 0; k < 4; ++k) {
+            sr.taken(5 + k, &extra[k]);
+            (void)sr.retired(5 + k);
+        }
+        assert(sr.peekRetired(1) == nullptr);
+        assert(sr.retired(1) == nullptr && sr.lastShown() == &extra[3]);
+
+        // m1: Wrap-safe sequence ordering across UINT64_MAX -> 1 (skipping reserved 0):
+        sr.reset();
+        const uint64_t sMax = UINT64_MAX;
+        sr.taken(sMax, &pages[0]); // delayed A at UINT64_MAX
+        sr.taken(1u, &pages[1]);   // newer B at 1 (wrapped past 0)
+        assert(sr.retired(1u) == nullptr && sr.lastShown() == &pages[1]);
+        // Delayed retirement of sMax after lastSeq == 1 MUST enter delayed branch, keep lastShown == &pages[1],
+        // and hand back &pages[0] (NOT &pages[1])!
+        assert(sr.peekRetired(sMax) == &pages[0]);
+        assert(sr.retired(sMax) == &pages[0] && sr.lastShown() == &pages[1]);
+        assert(sr.back(&pages[0]) && !sr.back(&pages[1]));
+        // Subsequent newer swap seq=2 hands back &pages[1] cleanly!
+        sr.taken(2u, &pages[2]);
+        assert(sr.retired(2u) == &pages[1] && sr.lastShown() == &pages[2]);
+    }
 }
 
 }  // namespace

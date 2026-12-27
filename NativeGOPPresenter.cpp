@@ -27,7 +27,9 @@ bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_
 void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
 // Bind the accepting presenter on the display work loop before waking the client.
 void native_legacy_gpu_bind(void *display,IOService *presenter);
+__attribute__((visibility("hidden"))) void native_legacy_gpu_delivered(void *display);
 void native_legacy_gpu_complete(void *display,int status);
+__attribute__((weak)) bool native_legacy_gpu_offer_admit(void *display) {(void)display;return true;}
 }
 class NativeGOPClient;
 class NativeGOPPresenter;
@@ -151,6 +153,8 @@ bool NativeGOPPresenter::offer(void *display,IOMemoryDescriptor *memory,uint64_t
     if(!gpuMode || !memory || !display || !gate)return false;
     IOLockLock(gate);
     bool accepted=online && gpuClient && !swap.offered;
+    // Waiting for the presenter gate can outlast the frame or its backend.
+    if(accepted)accepted=native_legacy_gpu_offer_admit(display);
     if(accepted) {
         native_legacy_gpu_bind(display,this);
         memory->retain();
@@ -255,6 +259,7 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
     // The kept entry pins this task. It cannot be evicted while the slot
     // is occupied and is detached under the same gate on abandonment.
     swap.map=map;swap.task=task;
+    native_legacy_gpu_delivered(swap.display);
     out->sequence=sequence;out->address=map->getVirtualAddress();out->bytes=map->getLength();out->stride=stride;
     out->width=width;out->height=height;out->format=format;out->reserved=id;
     IOLockUnlock(gate);
