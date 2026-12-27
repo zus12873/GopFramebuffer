@@ -487,6 +487,23 @@ static void sheng_display_standby_notify(bool off) {
     if (off) ++gStandbyNotifyOff; else ++gStandbyNotifyOn;
 }
 static bool sheng_display_standby_mmio_ready(void) { return gMmioReady; }
+static bool gClocksGated = false;
+static bool gMmioEnterAllow = true;
+static uint32_t gMmioActiveUsers = 0;
+extern "C" bool sheng_display_standby_clocks_gated(void) __attribute__((weak));
+extern "C" bool sheng_display_standby_clocks_gated(void) { return __atomic_load_n(&gClocksGated, __ATOMIC_ACQUIRE); }
+extern "C" bool sheng_display_standby_mmio_enter(void) __attribute__((weak));
+extern "C" bool sheng_display_standby_mmio_enter(void) {
+    if (!__atomic_load_n(&gMmioEnterAllow, __ATOMIC_ACQUIRE) || __atomic_load_n(&gClocksGated, __ATOMIC_ACQUIRE))
+        return false;
+    __atomic_fetch_add(&gMmioActiveUsers, 1u, __ATOMIC_ACQ_REL);
+    return true;
+}
+extern "C" void sheng_display_standby_mmio_exit(void) __attribute__((weak));
+extern "C" void sheng_display_standby_mmio_exit(void) {
+    assert(__atomic_fetch_sub(&gMmioActiveUsers, 1u, __ATOMIC_ACQ_REL) > 0u);
+}
+''' + extract('struct DisplayMmioGuard {', 'static bool displayMmioReadyGlobal()') + r'''
 static bool sheng_display_standby_wait_awake(void) {
     ++gStandbyWaitAwakeCalls;
     if (duringWake) duringWake();
@@ -958,7 +975,7 @@ struct Display : OSObject {
         return false;
     }
     bool displayMmioReady() {
-        displayAwakeConfirmed = gMmioReady && !sheng_system_sleeping;
+        displayAwakeConfirmed = gMmioReady && !sheng_system_sleeping && !sheng_display_standby_clocks_gated();
         return displayAwakeConfirmed;
     }
     enum class WakeStatus : uint8_t { Ready, Deferred, Failed };
@@ -1060,7 +1077,9 @@ struct Display : OSObject {
         transferred = false;
     }
     bool programLinear(const ActiveDpuBackend &, uint32_t, uint32_t, uint64_t &,
-                       const OriginalLegacySwapRequest *, BootCaller, uint64_t, uint64_t = 0ull) {
+                       const OriginalLegacySwapRequest *, BootCaller, uint64_t, uint64_t = 0ull,
+                       bool *outMmioBlocked = nullptr) {
+        if (outMmioBlocked) *outMmioBlocked = false;
         ++gLinearCalls;
         return false;
     }
@@ -4270,6 +4289,23 @@ int main() {
             sd.publishValidationBlankIntent(true, seqZero);
             assert(!gPanelBlanked);
             gBlankIntentOwner = savedOwner;
+        }
+        // DisplayMmioGuard + linearCtlFlushPending sanity in multi-layer harness
+        {
+            uint32_t fakeMdp[0x16000 / 4] = {};
+            sd.mdp = fakeMdp;
+            fakeMdp[Display::kCtlFlush / 4] = 0u;
+            assert(!sd.linearCtlFlushPending());
+            assert(__atomic_load_n(&gMmioActiveUsers, __ATOMIC_ACQUIRE) == 0u);
+            __atomic_store_n(&gMmioEnterAllow, false, __ATOMIC_RELEASE);
+            assert(sd.linearCtlFlushPending());
+            assert(__atomic_load_n(&gMmioActiveUsers, __ATOMIC_ACQUIRE) == 0u);
+            __atomic_store_n(&gMmioEnterAllow, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gClocksGated, true, __ATOMIC_RELEASE);
+            assert(!sd.displayMmioReady() && sd.linearCtlFlushPending());
+            assert(__atomic_load_n(&gMmioActiveUsers, __ATOMIC_ACQUIRE) == 0u);
+            __atomic_store_n(&gClocksGated, false, __ATOMIC_RELEASE);
+            sd.mdp = nullptr;
         }
         delete sd.ml->planLock;
         IOFree(sd.ml, sizeof(Display::MultiLayerState));

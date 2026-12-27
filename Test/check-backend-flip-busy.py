@@ -6,7 +6,7 @@ standby enforcement across snapshot/fence continuations, concurrent seqlock back
 stop/startDirect slot protection and asleep-start gating, boot-latch ownership, pre-fill,
 linear timeout protection, failed-swap report suppression, cancellation, and stale fence wakes."""
 from pathlib import Path
-import os, subprocess, sys, tempfile
+import os, re, subprocess, sys, tempfile
 
 repo = Path(__file__).resolve().parents[1]
 source = Path(sys.argv[1]) if len(sys.argv) > 1 else repo / 'NativeLegacyDisplay.cpp'
@@ -199,12 +199,24 @@ extern "C" volatile uint32_t gTestMmioReady = 1;
 extern "C" uint32_t gSleepReplaceGen = 0;
 extern "C" volatile uint32_t gStandbyWantOff = 0;
 extern "C" volatile uint32_t gStandbyGatesMmio = 0;
+extern "C" volatile uint32_t gTestClocksGated = 0;
+extern "C" volatile uint32_t gTestMmioEnterAllow = 1;
+extern "C" volatile uint32_t gTestMmioAllowCountdown = 0;
+extern "C" volatile uint32_t gTestMmioRaceGateOnEnter = 0;
+extern "C" volatile uint64_t gTestClocksGatedAdvanceNs = 0;
+extern "C" volatile uint64_t gTestMmioEnterAdvanceNs = 0;
+extern "C" volatile uint32_t gMmioEnterCalls = 0;
+extern "C" volatile uint32_t gMmioEnterSucceeded = 0;
+extern "C" volatile uint32_t gMmioExitCalls = 0;
+extern "C" volatile int32_t gMmioActiveUsers = 0;
+extern "C" volatile uint32_t gMmioUnderflow = 0;
 extern "C" bool gWakeResult = true, gWakeSetsMmioReady = false;
 extern "C" unsigned gWakeCalls = 0, gStandbyOnCalls = 0, gStandbyOffCalls = 0, gScanoutReleasedCalls = 0;
 extern "C" uint64_t gScanoutSlots[4] = {};
 extern "C" uint64_t gNow, gWaitDuration;
 extern void (*duringWake)();
 extern void (*onStandbyNotify)(bool);
+extern void (*onMmioExit)();
 extern "C" bool sheng_display_standby_wait_awake(void) {
     __atomic_fetch_add(&gWakeCalls, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&gNow, gWaitDuration, __ATOMIC_RELAXED);
@@ -239,9 +251,51 @@ extern "C" bool sheng_display_standby_mmio_ready(void) {
 extern "C" uint32_t sheng_display_standby_sleep_replace_gen(void) {
     return __atomic_load_n(&gSleepReplaceGen, __ATOMIC_ACQUIRE);
 }
+extern "C" bool sheng_display_standby_clocks_gated(void) {
+    if (const uint64_t adv = __atomic_exchange_n(&gTestClocksGatedAdvanceNs, 0ull, __ATOMIC_ACQ_REL))
+        __atomic_fetch_add(&gNow, adv, __ATOMIC_ACQ_REL);
+    return __atomic_load_n(&gTestClocksGated, __ATOMIC_SEQ_CST) != 0u;
+}
+extern "C" bool sheng_display_standby_mmio_enter(void) {
+    __atomic_fetch_add(&gMmioEnterCalls, 1u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&gTestClocksGated, __ATOMIC_SEQ_CST) != 0u ||
+        __atomic_load_n(&gTestMmioEnterAllow, __ATOMIC_ACQUIRE) == 0u) return false;
+    __atomic_fetch_add(&gMmioActiveUsers, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gTestClocksGated, __ATOMIC_SEQ_CST) != 0u) {
+        __atomic_fetch_sub(&gMmioActiveUsers, 1, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    uint32_t cd = __atomic_load_n(&gTestMmioAllowCountdown, __ATOMIC_ACQUIRE);
+    while (cd > 0u) {
+        if (__atomic_compare_exchange_n(&gTestMmioAllowCountdown, &cd, cd - 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (cd == 1u) __atomic_store_n(&gTestMmioEnterAllow, 0u, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    if (const uint64_t adv = __atomic_exchange_n(&gTestMmioEnterAdvanceNs, 0ull, __ATOMIC_ACQ_REL))
+        __atomic_fetch_add(&gNow, adv, __ATOMIC_ACQ_REL);
+    if (__atomic_exchange_n(&gTestMmioRaceGateOnEnter, 0u, __ATOMIC_ACQ_REL) != 0u)
+        __atomic_store_n(&gTestClocksGated, 1u, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&gMmioEnterSucceeded, 1u, __ATOMIC_RELAXED);
+    return true;
+}
+extern "C" void sheng_display_standby_mmio_exit(void) {
+    __atomic_fetch_add(&gMmioExitCalls, 1u, __ATOMIC_RELAXED);
+    const int32_t prev = __atomic_fetch_sub(&gMmioActiveUsers, 1, __ATOMIC_SEQ_CST);
+    if (prev <= 0) __atomic_fetch_add(&gMmioUnderflow, 1u, __ATOMIC_RELAXED);
+    if (auto run = __atomic_exchange_n(&onMmioExit, static_cast<void (*)()>(nullptr), __ATOMIC_ACQ_REL)) run();
+}
 '''
 
 WEAK_SYMS_ABSENT_CPP = WEAK_SYMS_COMMON
+
+WEAK_SYMS_CLOCKS_GATED_ONLY_CPP = WEAK_SYMS_COMMON + r'''
+extern "C" bool sheng_display_standby_clocks_gated(void) {
+    if (const uint64_t adv = __atomic_exchange_n(&gTestClocksGatedAdvanceNs, 0ull, __ATOMIC_ACQ_REL))
+        __atomic_fetch_add(&gNow, adv, __ATOMIC_ACQ_REL);
+    return __atomic_load_n(&gTestClocksGated, __ATOMIC_SEQ_CST) != 0u;
+}
+'''
 
 WEAK_SYMS_NOTIFY_ONLY_CPP = r'''
 #include <cstdint>
@@ -251,12 +305,24 @@ extern "C" volatile uint32_t gTestMmioReady = 1;
 extern "C" uint32_t gSleepReplaceGen = 0;
 extern "C" volatile uint32_t gStandbyWantOff = 0;
 extern "C" volatile uint32_t gStandbyGatesMmio = 0;
+extern "C" volatile uint32_t gTestClocksGated = 0;
+extern "C" volatile uint32_t gTestMmioEnterAllow = 1;
+extern "C" volatile uint32_t gTestMmioAllowCountdown = 0;
+extern "C" volatile uint32_t gTestMmioRaceGateOnEnter = 0;
+extern "C" volatile uint64_t gTestClocksGatedAdvanceNs = 0;
+extern "C" volatile uint64_t gTestMmioEnterAdvanceNs = 0;
+extern "C" volatile uint32_t gMmioEnterCalls = 0;
+extern "C" volatile uint32_t gMmioEnterSucceeded = 0;
+extern "C" volatile uint32_t gMmioExitCalls = 0;
+extern "C" volatile int32_t gMmioActiveUsers = 0;
+extern "C" volatile uint32_t gMmioUnderflow = 0;
 extern "C" bool gWakeResult = true, gWakeSetsMmioReady = false;
 extern "C" unsigned gWakeCalls = 0, gStandbyOnCalls = 0, gStandbyOffCalls = 0, gScanoutReleasedCalls = 0;
 extern "C" uint64_t gScanoutSlots[4] = {};
 extern "C" uint64_t gNow, gWaitDuration;
 extern void (*duringWake)();
 extern void (*onStandbyNotify)(bool);
+extern void (*onMmioExit)();
 extern "C" void sheng_display_standby_notify(bool wantOff) {
     __atomic_store_n(&gStandbyWantOff, wantOff ? 1u : 0u, __ATOMIC_RELEASE);
     if (wantOff) __atomic_fetch_add(&gStandbyOnCalls, 1u, __ATOMIC_RELAXED);
@@ -281,6 +347,7 @@ PREFIX = r'''#include "NativeDpuBackend.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <sys/mman.h>
 #include <thread>
 #include <functional>
 #include <unordered_map>
@@ -366,11 +433,25 @@ extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern "C" volatile uint32_t gTestMmioReady;
 extern "C" volatile uint32_t gStandbyWantOff;
 extern "C" volatile uint32_t gStandbyGatesMmio;
+extern "C" volatile uint32_t gTestClocksGated;
+extern "C" volatile uint32_t gTestMmioEnterAllow;
+extern "C" volatile uint32_t gTestMmioAllowCountdown;
+extern "C" volatile uint32_t gTestMmioRaceGateOnEnter;
+extern "C" volatile uint64_t gTestClocksGatedAdvanceNs;
+extern "C" volatile uint64_t gTestMmioEnterAdvanceNs;
+extern "C" volatile uint32_t gMmioEnterCalls;
+extern "C" volatile uint32_t gMmioEnterSucceeded;
+extern "C" volatile uint32_t gMmioExitCalls;
+extern "C" volatile int32_t gMmioActiveUsers;
+extern "C" volatile uint32_t gMmioUnderflow;
 extern "C" bool gWakeResult, gWakeSetsMmioReady;
 extern "C" unsigned gWakeCalls, gStandbyOnCalls, gStandbyOffCalls, gScanoutReleasedCalls;
 extern "C" uint64_t gScanoutSlots[4];
 extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
 extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+extern "C" void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
 extern "C" uint32_t sheng_display_standby_sleep_replace_gen(void) __attribute__((weak_import));
 extern "C" uint32_t gSleepReplaceGen;
 extern "C" void sheng_display_standby_notify(bool wantOff) __attribute__((weak_import));
@@ -445,6 +526,7 @@ enum { GpuTraceDisplayLatch = 1, GpuTraceDisplayFence = 2 };
 template <typename... Args> static void gpuTraceEvent(Args...) {}
 void (*duringWake)() = nullptr;
 void (*onStandbyNotify)(bool) = nullptr;
+void (*onMmioExit)() = nullptr;
 static std::function<void()> beforeFlip;
 static void native_legacy_swap_stage(unsigned stage) {
     if (stage == 1 && beforeFlip) beforeFlip();
@@ -1498,6 +1580,18 @@ static void resetEnv(Display &d, bool withBackend = true, bool start = true) {
     __atomic_store_n(&native_legacy_panel_off, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gTestMmioReady, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTestMmioAllowCountdown, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTestMmioRaceGateOnEnter, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTestClocksGatedAdvanceNs, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTestMmioEnterAdvanceNs, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMmioEnterCalls, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMmioEnterSucceeded, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMmioExitCalls, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMmioActiveUsers, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMmioUnderflow, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&onMmioExit, static_cast<void (*)()>(nullptr), __ATOMIC_RELEASE);
     gBootTransfer = 1; gBootRetire = 1; gBootSwapInfo = 1; gBootRelbuf = 1; gActivateOk = true;
     gEarlyRetire = 1; gFlushCalls = 0;
     gFillCalls = 0; gCopyCalls = 0; gGpuOfferCalls = 0; gGpuOfferAccept = false; gFillFail = false;
@@ -10844,6 +10938,606 @@ __attribute__((noinline)) static void testFrameWakeAndStartup() {
     std::puts("PASS R16a through R21a regressions (PM, wake, frame deadlines and lock order)");
 }
 
+static void testDisplayMmioGuard() {
+    constexpr size_t kTrapBytes = 0x20000u;
+    void *trapRaw = mmap(nullptr, kTrapBytes, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(trapRaw != MAP_FAILED);
+    auto *trapMdp = reinterpret_cast<volatile uint32_t *>(trapRaw);
+
+    auto assertBalancedMmio = []() {
+        assert(__atomic_load_n(&gMmioActiveUsers, __ATOMIC_SEQ_CST) == 0);
+        assert(__atomic_load_n(&gMmioUnderflow, __ATOMIC_ACQUIRE) == 0u);
+        assert(__atomic_load_n(&gMmioEnterSucceeded, __ATOMIC_ACQUIRE) ==
+               __atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE));
+    };
+
+    // 1. DisplayMmioGuard RAII semantics across all 3 linkage modes:
+    //    (a) mmio_enter/mmio_exit + clocks_gated linked,
+    //    (b) clocks_gated-only fallback (mmio_enter unlinked),
+    //    (c) fully absent (all 3 unlinked -> unconditional pass-through).
+    {
+        Display d;
+        resetEnv(d, false, false);
+        if (&sheng_display_standby_mmio_enter && &sheng_display_standby_mmio_exit) {
+            {
+                DisplayMmioGuard g;
+                assert(g.entered());
+                assert(__atomic_load_n(&gMmioActiveUsers, __ATOMIC_SEQ_CST) == 1);
+                g.release();
+                assert(!g.entered() && __atomic_load_n(&gMmioActiveUsers, __ATOMIC_SEQ_CST) == 0);
+                // Second release + destructor must be idempotent (zero double-exit).
+                g.release();
+            }
+            assertBalancedMmio();
+            assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == 1u);
+            assert(__atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE) == 1u);
+
+            // Denied by mmio_enter returning false: zero exit calls!
+            __atomic_store_n(&gTestMmioEnterAllow, 0u, __ATOMIC_RELEASE);
+            {
+                DisplayMmioGuard g;
+                assert(!g.entered());
+                assert(__atomic_load_n(&gMmioActiveUsers, __ATOMIC_SEQ_CST) == 0);
+            }
+            assertBalancedMmio();
+            assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == 2u);
+            assert(__atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE) == 1u);
+            __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+
+            // Denied by clocks_gated == true: zero exit calls!
+            __atomic_store_n(&gTestClocksGated, 1u, __ATOMIC_SEQ_CST);
+            {
+                DisplayMmioGuard g;
+                assert(!g.entered());
+                assert(__atomic_load_n(&gMmioActiveUsers, __ATOMIC_SEQ_CST) == 0);
+            }
+            assertBalancedMmio();
+            assert(__atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE) == 1u);
+            __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+
+            // m3: Deterministic immediate post-entry release when clocks_gated flips true right after
+            // mmio_enter() succeeds -> entered() == false, 1 enter, 1 ok, 1 exit, 0 active users,
+            // and destructor does NOT double-exit!
+            {
+                const uint32_t e0 = __atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE);
+                const uint32_t ok0 = __atomic_load_n(&gMmioEnterSucceeded, __ATOMIC_ACQUIRE);
+                const uint32_t ex0 = __atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&gTestMmioRaceGateOnEnter, 1u, __ATOMIC_RELEASE);
+                {
+                    DisplayMmioGuard g;
+                    assert(!g.entered());
+                    assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == e0 + 1u);
+                    assert(__atomic_load_n(&gMmioEnterSucceeded, __ATOMIC_ACQUIRE) == ok0 + 1u);
+                    assert(__atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE) == ex0 + 1u);
+                    assert(__atomic_load_n(&gMmioActiveUsers, __ATOMIC_SEQ_CST) == 0);
+                }
+                assert(__atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE) == ex0 + 1u);
+                assertBalancedMmio();
+                __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+            }
+        } else if (&sheng_display_standby_clocks_gated) {
+            // clocks_gated-only fallback when mmio_enter is unlinked.
+            __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+            {
+                DisplayMmioGuard g;
+                assert(g.entered());
+            }
+            __atomic_store_n(&gTestClocksGated, 1u, __ATOMIC_SEQ_CST);
+            {
+                DisplayMmioGuard g;
+                assert(!g.entered());
+            }
+            // Prove PROT_NONE mdp is never touched in clocks_gated-only fallback!
+            d.mdp = trapMdp;
+            assert(d.linearCtlFlushPending());
+            d.mdp = d.regs;
+            __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+        } else {
+            // Fully absent fallback: unconditional pass-through.
+            DisplayMmioGuard g;
+            assert(g.entered());
+        }
+    }
+
+    // 2. clocks_gated() == true rejects displayMmioReady(), displayMmioReadyGlobal(),
+    //    displayMmioReadyForActiveOp(), waitDisplayAwake() fast path, and drainPendingBackendStops().
+    if (&sheng_display_standby_clocks_gated) {
+        Display d;
+        resetEnv(d, true, true);
+        d.displayAwakeConfirmed = true;
+        assert(d.displayMmioReady());
+        assert(d.displayMmioReadyForActiveOp());
+        if (&sheng_display_standby_mmio_ready) assert(displayMmioReadyGlobal());
+
+        __atomic_store_n(&gTestClocksGated, 1u, __ATOMIC_SEQ_CST);
+        assert(!d.displayMmioReady() && !d.displayAwakeConfirmed);
+        assert(!d.displayMmioReadyForActiveOp());
+        assert(!displayMmioReadyGlobal());
+        // Even during sleepReplaceActive, clocks_gated() == true blocks displayMmioReadyForActiveOp().
+        if (&sheng_display_standby_sleep_replace_gen) {
+            __atomic_store_n(&gSleepReplaceGen, 77u, __ATOMIC_RELEASE);
+            d.sleepReplaceActive = true;
+            d.activeSleepReplaceGen = 77u;
+            assert(!d.sleepReplaceAuthorized(77u));
+            assert(!d.displayMmioReadyForActiveOp());
+            __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+            assert(d.sleepReplaceAuthorized(77u));
+            assert(d.displayMmioReadyForActiveOp());
+            d.sleepReplaceActive = false;
+            d.activeSleepReplaceGen = 0u;
+            __atomic_store_n(&gSleepReplaceGen, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gTestClocksGated, 1u, __ATOMIC_SEQ_CST);
+        }
+        // m1: Gated-wake regression (no circular dependency: wake runs while clocks_gated == true!).
+        //     (a) Direct waitDisplayAwake() with stale displayAwakeConfirmed=true and clocks_gated=1:
+        //         - If waiter does NOT ungate clocks, waitDisplayAwake() runs waiter once and returns Failed.
+        //         - When waiter ungates clocks (duringWake clears gTestClocksGated & restores readiness),
+        //           waiter runs exactly once off-gate and returns WakeStatus::Ready!
+        static Display *gWakeDisp = nullptr;
+        static unsigned gWakeOffGateSeen = 0u;
+        gWakeDisp = &d;
+        gWakeOffGateSeen = 0u;
+        if (&sheng_display_standby_wait_awake) {
+            d.displayAwakeConfirmed = true;
+            gWakeResult = true;
+            const unsigned w0 = gWakeCalls;
+            assert(d.waitDisplayAwake() == Display::WakeStatus::Failed && !d.displayAwakeConfirmed);
+            assert(gWakeCalls == w0 + 1u);
+
+            d.displayAwakeConfirmed = true;
+            if (&sheng_display_standby_mmio_ready) __atomic_store_n(&gTestMmioReady, 0u, __ATOMIC_RELEASE);
+            duringWake = []() {
+                assert(!gWakeDisp->loop.inGate());
+                ++gWakeOffGateSeen;
+                __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&gTestMmioReady, 1u, __ATOMIC_RELEASE);
+            };
+            assert(d.waitDisplayAwake() == Display::WakeStatus::Ready && d.displayAwakeConfirmed && d.displayMmioReady());
+            assert(gWakeCalls == w0 + 2u && gWakeOffGateSeen == 1u);
+
+            // (b) PM-off -> clocks gated -> PM-on recovery (with off-gate assertion).
+            assert(d.setPowerState(0, nullptr) == kIOReturnSuccess);
+            drainHostThreadCalls();
+            __atomic_store_n(&gTestClocksGated, 1u, __ATOMIC_SEQ_CST);
+            if (&sheng_display_standby_mmio_ready) __atomic_store_n(&gTestMmioReady, 0u, __ATOMIC_RELEASE);
+            assert(!d.displayMmioReady());
+            const unsigned wPm = gWakeCalls;
+            const unsigned offGatePm0 = gWakeOffGateSeen;
+            static unsigned gPmNotifyFalseSeen = 0u;
+            gPmNotifyFalseSeen = 0u;
+            onStandbyNotify = [](bool wantOff) {
+                if (!wantOff) {
+                    ++gPmNotifyFalseSeen;
+                    // On probe builds, notify(false) precedes readiness check even while clocks are still gated.
+                    if (&sheng_display_standby_mmio_ready) {
+                        __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+                        __atomic_store_n(&gTestMmioReady, 1u, __ATOMIC_RELEASE);
+                    }
+                }
+            };
+            if (!&sheng_display_standby_mmio_ready) {
+                duringWake = []() {
+                    assert(!gWakeDisp->loop.inGate());
+                    ++gWakeOffGateSeen;
+                    __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+                    __atomic_store_n(&gTestMmioReady, 1u, __ATOMIC_RELEASE);
+                };
+            }
+            assert(d.setPowerState(1, nullptr) == kIOReturnSuccess);
+            drainHostThreadCalls();
+            assert(gPmNotifyFalseSeen == 1u);
+            if (!&sheng_display_standby_mmio_ready) {
+                assert(gWakeCalls == wPm + 1u && gWakeOffGateSeen == offGatePm0 + 1u);
+            }
+            assert(d.displayAwakeConfirmed && d.displayMmioReady());
+
+            // (c) System-sleep + clocks gated -> 0 wake calls while sleeping -> wake exit runs waiter once off-gate!
+            __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gTestClocksGated, 1u, __ATOMIC_SEQ_CST);
+            if (&sheng_display_standby_mmio_ready) __atomic_store_n(&gTestMmioReady, 0u, __ATOMIC_RELEASE);
+            const unsigned wSlp = gWakeCalls;
+            assert(!d.displayMmioReady() && d.waitDisplayAwake() == Display::WakeStatus::Failed);
+            assert(gWakeCalls == wSlp);
+            __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+            const unsigned offGateSlp0 = gWakeOffGateSeen;
+            duringWake = []() {
+                assert(!gWakeDisp->loop.inGate());
+                ++gWakeOffGateSeen;
+                __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&gTestMmioReady, 1u, __ATOMIC_RELEASE);
+            };
+            assert(d.waitDisplayAwake() == Display::WakeStatus::Ready && d.displayAwakeConfirmed && d.displayMmioReady());
+            assert(gWakeCalls == wSlp + 1u && gWakeOffGateSeen == offGateSlp0 + 1u);
+            __atomic_store_n(&gTestClocksGated, 1u, __ATOMIC_SEQ_CST);
+        }
+        gWakeDisp = nullptr;
+
+        // drainPendingBackendStops() must NOT call ops->stop() while clocks_gated() == true.
+        const unsigned stopsBefore = gB.stopCalls;
+        assert(enqueuePendingBackendStop(&gOps, d.backendStartedGen, d.backendActivationSeq, d.displayId) ==
+               EnqueueStopStatus::Enqueued);
+        assert(drainPendingBackendStops(true) == DrainStopStatus::NotReady);
+        assert(gB.stopCalls == stopsBefore);
+        __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+        assert(drainPendingBackendStops(true) == DrainStopStatus::Ok);
+        assert(gB.stopCalls == stopsBefore + 1u);
+    }
+
+    // 3. Exhaustive site-by-site verification of ALL 7 raw mdp[] sites using PROT_NONE trap
+    //    when mmio_enter() returns false (and balanced enter/exit when allowed).
+    if (&sheng_display_standby_mmio_enter && &sheng_display_standby_mmio_exit) {
+        // Site 1: scanReach()
+        {
+            Display d;
+            resetEnv(d, false, false);
+            d.directBoot = false;
+            d.shownSlot = 0;
+            d.directSlots[0].iova = 0x10000000u;
+            d.directSlots[1].iova = 0x20000000u;
+            d.regs[(Display::kVig[0] + 0x14) / 4] = 0x20000000u;
+            const uint32_t e0 = __atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE);
+            assert(d.scanReach(1) != nullptr); // VIG0 active IOVA matches slot 1
+            assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == e0 + 1u);
+            assertBalancedMmio();
+
+            // Denied -> ZERO mdp[] read (PROT_NONE!), slot 1 skipped, slot 0 software protection preserved!
+            d.mdp = trapMdp;
+            __atomic_store_n(&gTestMmioEnterAllow, 0u, __ATOMIC_RELEASE);
+            assert(d.scanReach(1) == nullptr);
+            assert(d.scanReach(0) != nullptr); // shownSlot protection still holds!
+            assertBalancedMmio();
+            __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+            d.mdp = d.regs;
+        }
+
+        // Site 2: linearCtlFlushPending direct + runBootBlackReplace pre-sleep & post-submit race
+        {
+            Display d;
+            resetEnv(d, false, false);
+            d.regs[Display::kCtlFlush / 4] = 0u;
+            assert(!d.linearCtlFlushPending());
+            assertBalancedMmio();
+            d.regs[Display::kCtlFlush / 4] = 0x3u;
+            assert(d.linearCtlFlushPending());
+            assertBalancedMmio();
+            // Denied on PROT_NONE mdp -> conservatively returns true (needsConfirm = true), zero touch!
+            d.mdp = trapMdp;
+            __atomic_store_n(&gTestMmioEnterAllow, 0u, __ATOMIC_RELEASE);
+            assert(d.linearCtlFlushPending());
+            assertBalancedMmio();
+            __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+            d.mdp = d.regs;
+
+            // runBootBlackReplace() pre-sleep rejected immediately on clocks_gated == 1 without touching trapMdp!
+            if (&sheng_display_standby_sleep_replace_gen) {
+                d.directOn = true;
+                d.directBoot = false;
+                d.shownSlot = 0;
+                d.directSlots[0].memory = &gMem;
+                d.directSlots[0].physical = d.directSlots[0].anchorPhysical = 0x51000000ull;
+                d.directSlots[0].iova = 0x10000000u;
+                d.mdp = trapMdp;
+                __atomic_store_n(&gSleepReplaceGen, 88u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gTestClocksGated, 1u, __ATOMIC_SEQ_CST);
+                assert(!d.prepareSleepReplace(88u));
+                assertBalancedMmio();
+                __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+
+                // m2: runBootBlackReplace() post-submit race: hook first successful MMIO exit to clear
+                // CTL_FLUSH=0 AND point mdp=trapMdp (PROT_NONE) AND deny second entry -> linearCtlFlushPending()
+                // must NOT touch trapMdp and must return true (needsConfirm=true) instead of mistaking 0 for latch!
+                static Display *gRaceDisp = nullptr;
+                static volatile uint32_t *gRaceTrapMdp = nullptr;
+                gRaceDisp = &d;
+                gRaceTrapMdp = trapMdp;
+                d.mdp = d.regs;
+                d.regs[Display::kCtlFlush / 4] = 0u;
+                d.publishProtectedScanoutState();
+                assert(native_dpu_scanout_busy(d.directSlots[0].physical));
+                const uint32_t repE0 = __atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE);
+                const uint32_t repOk0 = __atomic_load_n(&gMmioEnterSucceeded, __ATOMIC_ACQUIRE);
+                const uint32_t repEx0 = __atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&onMmioExit, +[]() {
+                    gRaceDisp->regs[Display::kCtlFlush / 4] = 0u;
+                    gRaceDisp->mdp = gRaceTrapMdp;
+                    __atomic_store_n(&gTestMmioEnterAllow, 0u, __ATOMIC_RELEASE);
+                }, __ATOMIC_RELEASE);
+                assert(!d.prepareSleepReplace(88u));
+                // Enter #1 (programLinear ok+exit), Enter #2 (linearCtlFlushPending denied),
+                // Enter #3 (pollBootConfirmOnce denied -> term=true).
+                assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == repE0 + 3u);
+                assert(__atomic_load_n(&gMmioEnterSucceeded, __ATOMIC_ACQUIRE) == repOk0 + 1u);
+                assert(__atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE) == repEx0 + 1u);
+                assert(!d.directBoot && d.backendBootConfirmPending && d.shownSlot == 0);
+                assert(native_dpu_scanout_busy(d.directSlots[0].physical));
+                assertBalancedMmio();
+                // Restore MMIO -> eventual confirmation completes and releases slot 0!
+                __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+                d.mdp = d.regs;
+                bool repTerm = false;
+                assert(d.pollBootConfirmOnce(repTerm));
+                assert(d.directBoot && !d.backendBootConfirmPending && !native_dpu_scanout_busy(d.directSlots[0].physical));
+                assertBalancedMmio();
+                gRaceDisp = nullptr;
+                gRaceTrapMdp = nullptr;
+                __atomic_store_n(&gSleepReplaceGen, 0u, __ATOMIC_RELEASE);
+            }
+        }
+
+        // Site 3: programLinear() + flip(), PLUS M1 submission deadline enforcement!
+        {
+            Display d;
+            resetEnv(d, false, false);
+            d.directSlots[1].memory = &gMem;
+            d.directSlots[1].physical = d.directSlots[1].anchorPhysical = 0x52000000ull;
+            d.directSlots[1].iova = 0x20000000u;
+            const uint64_t sub0 = __atomic_load_n(&gScanoutSubmission, __ATOMIC_ACQUIRE);
+
+            // Denied on PROT_NONE mdp -> FlipOutcome::Unsubmitted, ZERO mdp[] write, gScanoutSubmission unchanged!
+            d.mdp = trapMdp;
+            __atomic_store_n(&gTestMmioEnterAllow, 0u, __ATOMIC_RELEASE);
+            assert(d.flip(0x20000000u, 400u, &d.directSlots[1], nullptr, Display::BootCaller::None, 0ull, 0ull) ==
+                   Display::FlipOutcome::Unsubmitted);
+            assert(__atomic_load_n(&gScanoutSubmission, __ATOMIC_ACQUIRE) == sub0);
+            assert(!__atomic_load_n(&gPendingSubmitSlotMask, __ATOMIC_ACQUIRE));
+            assertBalancedMmio();
+
+            // M1-a: Time advances across the 50 ms deadline DURING displayMmioReadyForActiveOp() ->
+            //       0 mmio_enter calls, 0 mdp[] writes (PROT_NONE!), unchanged gScanoutSubmission,
+            //       cleared scanout reservation, FlipOutcome::Busy!
+            __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+            OriginalLegacySwapRequest rDead;
+            setupSwap(rDead, &gSurf, 992);
+            d.fenceBackendGen = __atomic_load_n(&gDpuBackendGen, __ATOMIC_ACQUIRE);
+            d.backendFlipDeferred = true;
+            d.backendFlipRequest = &rDead;
+            d.backendFlipSince = gNow;
+            gNow += 49500000ull; // 49.5 ms elapsed (0.5 ms left)
+            const uint32_t m1aE0 = __atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE);
+            // Direct programLinear() check: advance happens inside programLinear()'s own displayMmioReadyForActiveOp().
+            {
+                const ActiveDpuBackend b = loadActiveDpuBackend();
+                uint64_t subOut = 0;
+                bool mmioBlocked = true;
+                __atomic_store_n(&gTestClocksGatedAdvanceNs, 1000000ull, __ATOMIC_RELEASE); // +1 ms during readiness check
+                assert(!d.programLinear(b, 0x20000000u, 400u, subOut, &rDead, Display::BootCaller::None, 0ull, 0ull, &mmioBlocked));
+                assert(!mmioBlocked);
+                assert(__atomic_load_n(&gTestClocksGatedAdvanceNs, __ATOMIC_ACQUIRE) == 0ull);
+                assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == m1aE0);
+                assert(__atomic_load_n(&gScanoutSubmission, __ATOMIC_ACQUIRE) == sub0);
+            }
+            // End-to-end flip() check: reservation rolled back, FlipOutcome::Busy, 0 mmio_enter calls, 0 writes!
+            d.backendFlipSince = gNow;
+            gNow += 49500000ull; // 49.5 ms elapsed (0.5 ms left)
+            __atomic_store_n(&gTestClocksGatedAdvanceNs, 1000000ull, __ATOMIC_RELEASE);
+            assert(d.flip(0x20000000u, 400u, &d.directSlots[1], &rDead, Display::BootCaller::None, 0ull, 0ull) ==
+                   Display::FlipOutcome::Busy);
+            assert(__atomic_load_n(&gTestClocksGatedAdvanceNs, __ATOMIC_ACQUIRE) == 0ull);
+            assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == m1aE0);
+            assert(__atomic_load_n(&gScanoutSubmission, __ATOMIC_ACQUIRE) == sub0);
+            assert(!__atomic_load_n(&gPendingSubmitSlotMask, __ATOMIC_ACQUIRE));
+            assert(d.regs[Display::kCtlFlush / 4] == 0u && d.regs[(Display::kVig[0] + 0x14) / 4] == 0u);
+            assertBalancedMmio();
+            d.backendFlipDeferred = false;
+            d.backendFlipRequest = nullptr;
+
+            // M1-b: Time advances across absDeadline DURING DisplayMmioGuard admission ->
+            //       lock-free post-admission deadline check aborts BEFORE gScanoutSubmission increment
+            //       or PROT_NONE mdp[] write, releasing mmio_exit cleanly!
+            const uint64_t absLim = gNow + 500000ull; // 0.5 ms left
+            const uint32_t m1bE0 = __atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE);
+            const uint32_t m1bEx0 = __atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gTestMmioEnterAdvanceNs, 1000000ull, __ATOMIC_RELEASE); // +1 ms during mmio_enter
+            assert(d.flip(0x20000000u, 400u, &d.directSlots[1], nullptr, Display::BootCaller::None, 0ull, 0ull, absLim) ==
+                   Display::FlipOutcome::Busy);
+            assert(__atomic_load_n(&gTestMmioEnterAdvanceNs, __ATOMIC_ACQUIRE) == 0ull);
+            assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == m1bE0 + 1u);
+            assert(__atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE) == m1bEx0 + 1u);
+            assert(__atomic_load_n(&gScanoutSubmission, __ATOMIC_ACQUIRE) == sub0);
+            assert(!__atomic_load_n(&gPendingSubmitSlotMask, __ATOMIC_ACQUIRE));
+            assertBalancedMmio();
+
+            // Allowed on valid regs -> FlipOutcome::Submitted, writes VIG+CTL, increments gScanoutSubmission, balanced!
+            d.mdp = d.regs;
+            assert(d.flip(0x20000000u, 400u, &d.directSlots[1], nullptr, Display::BootCaller::None, 0ull, 0ull) ==
+                   Display::FlipOutcome::Submitted);
+            assert(__atomic_load_n(&gScanoutSubmission, __ATOMIC_ACQUIRE) == sub0 + 1u);
+            assert(d.regs[Display::kCtlFlush / 4] == 0x3u);
+            assert(d.regs[(Display::kVig[0] + 0x14) / 4] == 0x20000000u);
+            assertBalancedMmio();
+        }
+
+        // Site 4: pollBootConfirmOnce() (linear boot confirmation)
+        {
+            Display d;
+            resetEnv(d, false, false);
+            d.directBoot = false;
+            d.shownSlot = 0;
+            d.directSlots[0].memory = &gMem;
+            d.directSlots[0].physical = d.directSlots[0].anchorPhysical = 0x53000000ull;
+            assert(d.directToBoot(nullptr, Display::BootCaller::Blank, 0ull) == Display::BootTransition::Deferred);
+            assert(d.backendBootConfirmPending && !d.bootConfirmUsedBackend && !d.directBoot);
+            assertBalancedMmio();
+
+            // Denied on PROT_NONE mdp -> suspends cleanly, zero touch, does NOT confirm boot!
+            d.mdp = trapMdp;
+            __atomic_store_n(&gTestMmioEnterAllow, 0u, __ATOMIC_RELEASE);
+            bool term = false;
+            assert(!d.pollBootConfirmOnce(term));
+            assert(term && d.backendConfirmSuspended && d.backendBootConfirmPending && !d.directBoot);
+            assertBalancedMmio();
+
+            // Allowed on valid regs with CTL_FLUSH == 0 -> confirms boot cleanly!
+            __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+            d.mdp = d.regs;
+            d.regs[Display::kCtlFlush / 4] = 0u;
+            term = false;
+            assert(d.pollBootConfirmOnce(term));
+            assert(d.directBoot && !d.backendBootConfirmPending && !d.backendConfirmSuspended);
+            assertBalancedMmio();
+        }
+
+        // Site 5 & Site 7 (m2): directToBoot() and retryDeferredBackendFlip() post-submit denial races!
+        // Hook first successful MMIO exit (end of programLinear) to clear CTL_FLUSH=0 AND point mdp=trapMdp
+        // AND deny second entry -> proves linearCtlFlushPending() neither reads trapMdp nor mistakes 0 for latch!
+        {
+            static Display *gPostDisp = nullptr;
+            static volatile uint32_t *gPostTrap = nullptr;
+            gPostTrap = trapMdp;
+
+            // Site 7: directToBoot() -> Deferred with slot 0 still pinned, then eventual confirmation!
+            Display d;
+            resetEnv(d, false, false);
+            d.directBoot = false;
+            d.shownSlot = 0;
+            d.directSlots[0].memory = &gMem;
+            d.directSlots[0].physical = d.directSlots[0].anchorPhysical = 0x54000000ull;
+            d.publishProtectedScanoutState();
+            assert(native_dpu_scanout_busy(d.directSlots[0].physical));
+            gPostDisp = &d;
+            const uint32_t e0 = __atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE);
+            const uint32_t ok0 = __atomic_load_n(&gMmioEnterSucceeded, __ATOMIC_ACQUIRE);
+            const uint32_t ex0 = __atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&onMmioExit, +[]() {
+                gPostDisp->regs[Display::kCtlFlush / 4] = 0u;
+                gPostDisp->mdp = gPostTrap;
+                __atomic_store_n(&gTestMmioEnterAllow, 0u, __ATOMIC_RELEASE);
+            }, __ATOMIC_RELEASE);
+            const auto bt = d.directToBoot(nullptr, Display::BootCaller::Blank, 0ull);
+            assert(bt == Display::BootTransition::Deferred);
+            assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == e0 + 2u);
+            assert(__atomic_load_n(&gMmioEnterSucceeded, __ATOMIC_ACQUIRE) == ok0 + 1u);
+            assert(__atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE) == ex0 + 1u);
+            assert(d.backendBootConfirmPending && !d.directBoot && d.shownSlot == 0);
+            assert(native_dpu_scanout_busy(d.directSlots[0].physical));
+            assertBalancedMmio();
+            // Eventual confirmation succeeds once MMIO reopens (CTL_FLUSH already 0):
+            __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+            d.mdp = d.regs;
+            bool term7 = false;
+            assert(d.pollBootConfirmOnce(term7));
+            assert(d.directBoot && !d.backendBootConfirmPending && !native_dpu_scanout_busy(d.directSlots[0].physical));
+            assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == e0 + 3u);
+            assert(__atomic_load_n(&gMmioEnterSucceeded, __ATOMIC_ACQUIRE) == ok0 + 2u);
+            assert(__atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE) == ex0 + 2u);
+            assertBalancedMmio();
+
+            // Site 5: retryDeferredBackendFlip() -> enters confirmation, then 500 ms timeout keeps slot 0 protected!
+            resetEnv(d, false, false);
+            d.directBoot = false;
+            d.shownSlot = 0;
+            d.directSlots[0].memory = &gMem;
+            d.directSlots[0].physical = d.directSlots[0].anchorPhysical = 0x55000000ull;
+            d.publishProtectedScanoutState();
+            assert(native_dpu_scanout_busy(d.directSlots[0].physical));
+            d.backendFlipDeferred = true;
+            d.backendFlipBoot = true;
+            d.backendFlipBootCaller = Display::BootCaller::Blank;
+            d.backendFlipSince = gNow;
+            gPostDisp = &d;
+            const uint32_t e5 = __atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE);
+            const uint32_t ok5 = __atomic_load_n(&gMmioEnterSucceeded, __ATOMIC_ACQUIRE);
+            const uint32_t ex5 = __atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&onMmioExit, +[]() {
+                gPostDisp->regs[Display::kCtlFlush / 4] = 0u;
+                gPostDisp->mdp = gPostTrap;
+                __atomic_store_n(&gTestMmioEnterAllow, 0u, __ATOMIC_RELEASE);
+            }, __ATOMIC_RELEASE);
+            assert(d.retryDeferredBackendFlip());
+            assert(__atomic_load_n(&gMmioEnterCalls, __ATOMIC_ACQUIRE) == e5 + 2u);
+            assert(__atomic_load_n(&gMmioEnterSucceeded, __ATOMIC_ACQUIRE) == ok5 + 1u);
+            assert(__atomic_load_n(&gMmioExitCalls, __ATOMIC_ACQUIRE) == ex5 + 1u);
+            assert(!d.backendFlipDeferred && d.backendBootConfirmPending && !d.directBoot && d.shownSlot == 0);
+            assert(native_dpu_scanout_busy(d.directSlots[0].physical));
+            assertBalancedMmio();
+            // Advance past 500 ms confirmation timeout while still denied -> fails cleanly, slot 0 stays protected!
+            gNow += Display::kBackendConfirmTimeoutNs + 1000ull;
+            bool term5 = false;
+            assert(!d.pollBootConfirmOnce(term5));
+            assert(term5 && !d.backendBootConfirmPending && !d.directBoot && d.bootScanoutUncertain);
+            assert((d.unconfirmedSlotMask & 1u) != 0u && native_dpu_scanout_busy(d.directSlots[0].physical));
+            assertBalancedMmio();
+            __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+            d.mdp = d.regs;
+            gPostDisp = nullptr;
+            gPostTrap = nullptr;
+        }
+
+        // Site 6: latchTickCore() (linear slot latch confirmation)
+        {
+            Display d;
+            resetEnv(d, false, false);
+            OriginalLegacySwapRequest rLin;
+            setupSwap(rLin, &gSurf, 991);
+            d.queue = {&rLin};
+            d.validate(&rLin);
+            d.kickSwapQueue();
+            assert(d.latchRequest == &rLin && !d.latchUsedBackend && d.regs[Display::kCtlFlush / 4] == 0x3u);
+            assertBalancedMmio();
+
+            // Denied on PROT_NONE mdp -> suspends cleanly, zero touch, keeps latchRequest active!
+            d.mdp = trapMdp;
+            __atomic_store_n(&gTestMmioEnterAllow, 0u, __ATOMIC_RELEASE);
+            gNow += 1000000ull;
+            d.latchTick();
+            assert(d.latchRequest == &rLin && d.backendConfirmSuspended && gCompleted.empty());
+            assertBalancedMmio();
+
+            // Allowed on valid regs with CTL_FLUSH == 0 -> completes latch & retires cleanly!
+            __atomic_store_n(&gTestMmioEnterAllow, 1u, __ATOMIC_RELEASE);
+            d.mdp = d.regs;
+            d.regs[Display::kCtlFlush / 4] = 0u;
+            gNow += 1000000ull;
+            d.latchTick();
+            assert(!d.latchRequest && !d.backendConfirmSuspended && gCompleted.size() == 1 && gCompleted[0] == &rLin);
+            assertBalancedMmio();
+        }
+
+        // 4. Concurrent TSan drain stress: clocks-gating thread vs DisplayMmioGuard + linearCtlFlushPending reader.
+        //    Verifies the hardware AXI mutual-exclusion invariant: once clocksGated == 1 and mmioActiveUsers
+        //    drains to 0, NO DisplayMmioGuard can report entered() == true while clocksPhysicallyOff == true!
+        {
+            Display d;
+            resetEnv(d, false, false);
+            d.regs[Display::kCtlFlush / 4] = 0u;
+            std::atomic<bool> stop{false};
+            std::atomic<bool> clocksPhysicallyOff{false};
+            std::atomic<uint64_t> enteredCount{0};
+            std::thread reader([&] {
+                while (!stop.load(std::memory_order_acquire)) {
+                    (void)d.linearCtlFlushPending();
+                    DisplayMmioGuard g;
+                    if (g.entered()) {
+                        assert(!clocksPhysicallyOff.load(std::memory_order_acquire));
+                        enteredCount.fetch_add(1, std::memory_order_relaxed);
+                        (void)d.regs[Display::kCtlFlush / 4];
+                    }
+                }
+            });
+            for (unsigned iter = 0; iter < 500; ++iter) {
+                __atomic_store_n(&gTestClocksGated, 1u, __ATOMIC_SEQ_CST);
+                while (__atomic_load_n(&gMmioActiveUsers, __ATOMIC_SEQ_CST) != 0)
+                    std::this_thread::yield();
+                clocksPhysicallyOff.store(true, std::memory_order_release);
+                for (unsigned hold = 0; hold < 8; ++hold) std::this_thread::yield();
+                clocksPhysicallyOff.store(false, std::memory_order_release);
+                __atomic_store_n(&gTestClocksGated, 0u, __ATOMIC_SEQ_CST);
+                std::this_thread::yield();
+            }
+            stop.store(true, std::memory_order_release);
+            reader.join();
+            assert(enteredCount.load(std::memory_order_acquire) > 0u);
+            assertBalancedMmio();
+        }
+    }
+
+    assert(munmap(trapRaw, kTrapBytes) == 0);
+    std::puts("PASS DisplayMmioGuard + clocks_gated regression suite (all 7 mdp[] sites, PROT_NONE zero-touch, TSan drain)");
+}
+
 int main() {
     if (&sheng_display_standby_wait_awake) {
         testExhaustedRetiringSlots(true, true);
@@ -10864,6 +11558,7 @@ int main() {
     testRegistryPmDebt();
     testParkedSuccessorBudget();
     testFrameWakeAndStartup();
+    testDisplayMmioGuard();
     cleanupHostThreadCalls();
     return 0;
 }
@@ -10876,6 +11571,7 @@ with tempfile.TemporaryDirectory(prefix='gop-flip-busy-') as td:
     (root / 'test.cpp').write_text(PREFIX)
     (root / 'weak_present.cpp').write_text(WEAK_SYMS_PRESENT_CPP)
     (root / 'weak_absent.cpp').write_text(WEAK_SYMS_ABSENT_CPP)
+    (root / 'weak_clocks_gated_only.cpp').write_text(WEAK_SYMS_CLOCKS_GATED_ONLY_CPP)
     (root / 'weak_notify_only.cpp').write_text(WEAK_SYMS_NOTIFY_ONLY_CPP)
 
     # 1. Symbol-present build: ASan/UBSan -Werror
@@ -10919,6 +11615,18 @@ with tempfile.TemporaryDirectory(prefix='gop-flip-busy-') as td:
                     *absent_link, '-o', str(root / 'test_notify_only_tsan')], check=True)
     subprocess.run([str(root / 'test_notify_only_tsan')], check=True)
 
+    # 4c. clocks_gated-only fallback build (mmio_enter/mmio_exit unlinked, clocks_gated linked) under ASan/UBSan + TSan!
+    subprocess.run([cxx, '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-pthread',
+                    '-I', str(source.parent), str(root / 'test.cpp'), str(root / 'weak_clocks_gated_only.cpp'),
+                    *absent_link, '-o', str(root / 'test_clocks_gated_only_asan')], check=True)
+    subprocess.run([str(root / 'test_clocks_gated_only_asan')], check=True)
+    subprocess.run([cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=thread', '-fno-omit-frame-pointer', '-pthread',
+                    '-I', str(source.parent), str(root / 'test.cpp'), str(root / 'weak_clocks_gated_only.cpp'),
+                    *absent_link, '-o', str(root / 'test_clocks_gated_only_tsan')], check=True)
+    subprocess.run([str(root / 'test_clocks_gated_only_tsan')], check=True)
+
     # 5. Link the actual weak/strong admission hooks and hidden delivery hook across translation units.
     weak_admit_line = [ln for ln in presenter.splitlines() if '__attribute__((weak)) bool native_legacy_gpu_offer_admit' in ln]
     strong_admit_line = [ln for ln in text.splitlines() if 'extern "C" bool native_legacy_gpu_offer_admit(' in ln]
@@ -10952,8 +11660,106 @@ with tempfile.TemporaryDirectory(prefix='gop-flip-busy-') as td:
                         and not ln.strip().startswith('//')
                         and not ln.strip().startswith('extern "C"')]
     assert len(wait_awake_calls) == 1 and 'const bool awake=sheng_display_standby_wait_awake();' in wait_awake_calls[0], f'FAIL: R20a B6 expected exactly 1 sheng_display_standby_wait_awake() call site, got {wait_awake_calls}'
-    # Structural lock-DAG audit (B4): lifecycleLock is strictly leaf relative to gBlankIntentLock/gStandbyNotifyLock.
+    # m4: Scope-aware structural audit verifying EVERY individual raw mdp[] expression executes
+    # within an active, unreleased DisplayMmioGuard lifetime after successful admission!
+    for decl in (
+        'extern "C" bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));',
+        'extern "C" bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));',
+        'extern "C" void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));',
+    ):
+        assert decl in text, f'FAIL: missing locked cross-repo weak import {decl}'
+
+    def audit_mdp_guard_scopes(cpp_src):
+        # Strip comments and string literals while keeping exact newline line counts.
+        cleaned = re.sub(
+            r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+            lambda m: re.sub(r'[^\n]', ' ', m.group(0)),
+            cpp_src,
+            flags=re.DOTALL,
+        )
+        scopes = [{'guard': None, 'released': False, 'admitted': False}]
+        pending_reject_if = False
+        reject_if_depth = None
+        reject_if_has_return = False
+        pending_admit_if = False
+        admit_if_depth = None
+        exprs = []
+        for lineno, raw_ln in enumerate(cleaned.splitlines(), 1):
+            ln = raw_ln.strip()
+            # Track guard declaration in the current brace scope.
+            m_decl = re.search(r'\bDisplayMmioGuard\s+([A-Za-z_]\w*)\s*;', ln)
+            if m_decl:
+                scopes[-1]['guard'] = m_decl.group(1)
+                scopes[-1]['released'] = False
+                scopes[-1]['admitted'] = False
+            # Track explicit release() on any active guard in enclosing scopes.
+            for sc in scopes:
+                if sc['guard'] and re.search(rf'\b{sc["guard"]}\.release\s*\(', ln):
+                    sc['released'] = True
+            # Check inline `if (<guard>.entered() && ...)` on this line or opening a guarded if-block.
+            active_guard_scope = None
+            for sc in reversed(scopes):
+                if sc['guard']:
+                    active_guard_scope = sc
+                    break
+            inline_admitted = False
+            if active_guard_scope and not active_guard_scope['released']:
+                g = active_guard_scope['guard']
+                if re.search(rf'\bif\s*\([^)]*!\s*{g}\.entered\s*\(\s*\)', ln):
+                    if '{' in ln:
+                        pending_reject_if = True
+                        reject_if_depth = len(scopes)  # depth inside the `if` body after `{`
+                        reject_if_has_return = ('return' in ln[ln.index('{'):])
+                    elif re.search(r'\breturn\b', ln):
+                        active_guard_scope['admitted'] = True
+                elif re.search(rf'\bif\s*\([^)]*\b{g}\.entered\s*\(\s*\)\s*&&', ln):
+                    inline_admitted = True
+                    if '{' in ln:
+                        pending_admit_if = True
+                        admit_if_depth = len(scopes)
+            if pending_reject_if and len(scopes) - 1 == reject_if_depth and re.search(r'\breturn\b', ln):
+                reject_if_has_return = True
+            # Enumerate EVERY individual `mdp[` expression on this line (including both on line 5150!).
+            for m_mdp in re.finditer(r'\bmdp\[', raw_ln):
+                expr_col = m_mdp.start() + 1
+                if not active_guard_scope or active_guard_scope['released']:
+                    return (False, f'unguarded/post-release mdp[] at line {lineno}:{expr_col}: {ln}')
+                admitted_here = (
+                    active_guard_scope['admitted']
+                    or (inline_admitted and m_mdp.start() > raw_ln.find('.entered()'))
+                    or (pending_admit_if and admit_if_depth is not None and len(scopes) - 1 >= admit_if_depth)
+                )
+                if not admitted_here:
+                    return (False, f'mdp[] without verified entered() admission at line {lineno}:{expr_col}: {ln}')
+                exprs.append((lineno, expr_col, active_guard_scope['guard']))
+            # Update brace stack character by character on the stripped line.
+            for ch in raw_ln:
+                if ch == '{':
+                    scopes.append({'guard': None, 'released': False, 'admitted': False})
+                elif ch == '}':
+                    if pending_reject_if and len(scopes) - 1 == reject_if_depth:
+                        pending_reject_if = False
+                        reject_if_depth = None
+                        if reject_if_has_return and len(scopes) >= 2 and scopes[-2]['guard']:
+                            scopes[-2]['admitted'] = True
+                        reject_if_has_return = False
+                    if pending_admit_if and len(scopes) - 1 == admit_if_depth:
+                        pending_admit_if = False
+                        admit_if_depth = None
+                    if len(scopes) > 1:
+                        scopes.pop()
+        return (True, exprs)
+
+    # Self-test the scope-aware auditor on negative cases (post-brace, post-release, unguarded).
+    assert not audit_mdp_guard_scopes('void f() { { const DisplayMmioGuard g; if (!g.entered()) return; } (void)mdp[0]; }')[0]
+    assert not audit_mdp_guard_scopes('void f() { DisplayMmioGuard g; if (!g.entered()) return; g.release(); (void)mdp[0]; }')[0]
+    assert not audit_mdp_guard_scopes('void f() { const DisplayMmioGuard g; (void)mdp[0]; }')[0]
+    mdp_ok, mdp_res = audit_mdp_guard_scopes(text)
+    assert mdp_ok, f'FAIL: scope-aware mdp[] guard audit: {mdp_res}'
+    assert len(mdp_res) == 7, f'FAIL: expected exactly 7 raw mdp[] expressions in NativeLegacyDisplay.cpp, found {len(mdp_res)}: {mdp_res}'
+    print(f'PASS structural scope-aware mdp[] guard audit ({len(mdp_res)} expressions, all within active DisplayMmioGuard lifetime)')
     lines_src = text.splitlines()
+    # Structural lock-DAG audit (B4): lifecycleLock is strictly leaf relative to gBlankIntentLock/gStandbyNotifyLock.
     for idx, ln in enumerate(lines_src):
         if 'BackendGuard' in ln and 'lifecycleLock' in ln:
             tail = ln[ln.index('lifecycleLock'):]
@@ -11048,3 +11854,106 @@ with tempfile.TemporaryDirectory(prefix='gop-flip-busy-') as td:
                     str(root / 'tu_presenter.cpp'), str(root / 'tu_display.cpp'), str(root / 'tu_main_strong.cpp'),
                     '-o', str(root / 'test_strong_override')], check=True)
     subprocess.run([str(root / 'test_strong_override')], check=True)
+
+    # 6. m3: Asymmetric weak-import linkage tests on the real production DisplayMmioGuard:
+    #    (a) enter-only + clocks_gated (exit unlinked -> orphan enter NEVER invoked, falls back to clocks_gated)
+    #    (b) exit-only + clocks_gated (enter unlinked -> orphan exit NEVER invoked, falls back to clocks_gated)
+    #    (c) paired enter + exit WITHOUT clocks_gated (paired enter/exit balanced, zero probe dependency)
+    guard_def = extract('struct DisplayMmioGuard {', 'static bool displayMmioReadyGlobal()')
+    guard_common = (
+        '#include <cassert>\n#include <cstdint>\n#include <cstdio>\n'
+        'extern "C" bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));\n'
+        'extern "C" bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));\n'
+        'extern "C" void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));\n'
+        + guard_def
+    )
+    # (a) enter-only + clocks_gated
+    (root / 'mmio_enter_only_syms.cpp').write_text(
+        'extern "C" bool gAsymGated = false;\n'
+        'extern "C" unsigned gAsymEnterCalls = 0;\n'
+        'extern "C" bool sheng_display_standby_clocks_gated(void) { return gAsymGated; }\n'
+        'extern "C" bool sheng_display_standby_mmio_enter(void) { ++gAsymEnterCalls; return true; }\n'
+    )
+    (root / 'mmio_enter_only_main.cpp').write_text(
+        guard_common +
+        'extern "C" bool gAsymGated;\nextern "C" unsigned gAsymEnterCalls;\n'
+        'int main() {\n'
+        '    assert(&sheng_display_standby_mmio_enter && !&sheng_display_standby_mmio_exit && &sheng_display_standby_clocks_gated);\n'
+        '    gAsymGated = false;\n'
+        '    { DisplayMmioGuard g; assert(g.entered()); }\n'
+        '    gAsymGated = true;\n'
+        '    { DisplayMmioGuard g; assert(!g.entered()); }\n'
+        '    assert(gAsymEnterCalls == 0u);\n'
+        '    std::puts("PASS DisplayMmioGuard asymmetric linkage: enter-only (orphan enter unused)");\n'
+        '    return 0;\n'
+        '}\n'
+    )
+    subprocess.run([cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    str(root / 'mmio_enter_only_main.cpp'), str(root / 'mmio_enter_only_syms.cpp'),
+                    *absent_link, '-o', str(root / 'test_mmio_enter_only')], check=True)
+    subprocess.run([str(root / 'test_mmio_enter_only')], check=True)
+
+    # (b) exit-only + clocks_gated
+    (root / 'mmio_exit_only_syms.cpp').write_text(
+        'extern "C" bool gAsymGated = false;\n'
+        'extern "C" unsigned gAsymExitCalls = 0;\n'
+        'extern "C" bool sheng_display_standby_clocks_gated(void) { return gAsymGated; }\n'
+        'extern "C" void sheng_display_standby_mmio_exit(void) { ++gAsymExitCalls; }\n'
+    )
+    (root / 'mmio_exit_only_main.cpp').write_text(
+        guard_common +
+        'extern "C" bool gAsymGated;\nextern "C" unsigned gAsymExitCalls;\n'
+        'int main() {\n'
+        '    assert(!&sheng_display_standby_mmio_enter && &sheng_display_standby_mmio_exit && &sheng_display_standby_clocks_gated);\n'
+        '    gAsymGated = false;\n'
+        '    { DisplayMmioGuard g; assert(g.entered()); g.release(); }\n'
+        '    gAsymGated = true;\n'
+        '    { DisplayMmioGuard g; assert(!g.entered()); }\n'
+        '    assert(gAsymExitCalls == 0u);\n'
+        '    std::puts("PASS DisplayMmioGuard asymmetric linkage: exit-only (orphan exit unused)");\n'
+        '    return 0;\n'
+        '}\n'
+    )
+    subprocess.run([cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    str(root / 'mmio_exit_only_main.cpp'), str(root / 'mmio_exit_only_syms.cpp'),
+                    *absent_link, '-o', str(root / 'test_mmio_exit_only')], check=True)
+    subprocess.run([str(root / 'test_mmio_exit_only')], check=True)
+
+    # (c) paired enter + exit WITHOUT clocks_gated
+    (root / 'mmio_paired_no_probe_syms.cpp').write_text(
+        'extern "C" bool gAsymAllow = true;\n'
+        'extern "C" unsigned gAsymEnterCalls = 0, gAsymExitCalls = 0;\n'
+        'extern "C" int gAsymActive = 0;\n'
+        'extern "C" bool sheng_display_standby_mmio_enter(void) {\n'
+        '    ++gAsymEnterCalls;\n'
+        '    if (!gAsymAllow) return false;\n'
+        '    ++gAsymActive;\n'
+        '    return true;\n'
+        '}\n'
+        'extern "C" void sheng_display_standby_mmio_exit(void) {\n'
+        '    ++gAsymExitCalls;\n'
+        '    --gAsymActive;\n'
+        '}\n'
+    )
+    (root / 'mmio_paired_no_probe_main.cpp').write_text(
+        guard_common +
+        'extern "C" bool gAsymAllow;\nextern "C" unsigned gAsymEnterCalls, gAsymExitCalls;\nextern "C" int gAsymActive;\n'
+        'int main() {\n'
+        '    assert(&sheng_display_standby_mmio_enter && &sheng_display_standby_mmio_exit && !&sheng_display_standby_clocks_gated);\n'
+        '    gAsymAllow = true;\n'
+        '    { DisplayMmioGuard g; assert(g.entered() && gAsymActive == 1); }\n'
+        '    assert(gAsymEnterCalls == 1u && gAsymExitCalls == 1u && gAsymActive == 0);\n'
+        '    gAsymAllow = false;\n'
+        '    { DisplayMmioGuard g; assert(!g.entered() && gAsymActive == 0); }\n'
+        '    assert(gAsymEnterCalls == 2u && gAsymExitCalls == 1u && gAsymActive == 0);\n'
+        '    std::puts("PASS DisplayMmioGuard asymmetric linkage: paired enter/exit without clocks_gated");\n'
+        '    return 0;\n'
+        '}\n'
+    )
+    subprocess.run([cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    str(root / 'mmio_paired_no_probe_main.cpp'), str(root / 'mmio_paired_no_probe_syms.cpp'),
+                    *absent_link, '-o', str(root / 'test_mmio_paired_no_probe')], check=True)
+    subprocess.run([str(root / 'test_mmio_paired_no_probe')], check=True)

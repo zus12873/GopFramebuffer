@@ -19,6 +19,9 @@ for marker in (
     'native_legacy_blit_scaled(',
     'native_legacy_is_full_rect(',
     'extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));',
+    'extern "C" bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));',
+    'extern "C" bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));',
+    'extern "C" void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));',
     'const WakeStatus ws=waitDisplayAwake();',
     'if(mmioReadyForStop)d->directToBoot(nullptr,BootCaller::Teardown,0ull);',
 ):
@@ -214,6 +217,8 @@ static constexpr uint64_t kCapUbwcCompanion = 1ULL << 7;
 struct FakeBackendOps { uint64_t capabilities = 0; };
 extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+bool gTestClocksGated = false;
 static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
 
 static struct Counters {
@@ -1009,6 +1014,20 @@ int main() {
             assert(!d.validateSwap(&reqRot) && d.validated[0] == nullptr);
             d.removeValidated(&reqOk);
         }
+
+        // clocks_gated() == true rejects displayMmioReady() and clears displayAwakeConfirmed.
+        {
+            gStandbyAwake = true;
+            gTestClocksGated = false;
+            d.displayAwakeConfirmed = true;
+            d.panelPowerOff = false;
+            d.standbyRequested = false;
+            assert(d.displayMmioReady());
+            gTestClocksGated = true;
+            assert(!d.displayMmioReady() && !d.displayAwakeConfirmed);
+            gTestClocksGated = false;
+            assert(d.displayMmioReady() && d.displayAwakeConfirmed);
+        }
     }
 
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");
@@ -1032,7 +1051,7 @@ with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
     ])
     (root / 'methods.inc').write_text('\n'.join([refresh_method, stage_method, boot_method, kick_host, retire_en_method, finish_method, validate_method, wait_awake_method]))
     (root / 'test.cpp').write_text(harness)
-    (root / 'weak_syms.cpp').write_text('#include <cstdint>\nextern bool gStandbyAwake;\nextern "C" volatile uint32_t sheng_system_sleeping = 0;\nextern "C" bool sheng_display_standby_mmio_ready(void) { return gStandbyAwake; }\n')
+    (root / 'weak_syms.cpp').write_text('#include <cstdint>\nextern bool gStandbyAwake;\nextern bool gTestClocksGated;\nextern "C" volatile uint32_t sheng_system_sleeping = 0;\nextern "C" bool sheng_display_standby_mmio_ready(void) { return gStandbyAwake; }\nextern "C" bool sheng_display_standby_clocks_gated(void) { return gTestClocksGated; }\n')
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     '-I', str(repo),

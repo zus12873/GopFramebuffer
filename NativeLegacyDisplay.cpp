@@ -355,6 +355,9 @@ extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 // transitioning, without blocking the work loop or clearing wantOff).
 extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
 extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+extern "C" void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
 extern "C" uint32_t sheng_display_standby_sleep_replace_gen(void) __attribute__((weak_import));
 // Sleep/wake serialized replacement telemetry (separate from native_legacy_swapstat[16] ABI):
 // [0] pre-sleep replace attempts, [1] confirmed, [2] failed/refused,
@@ -1066,8 +1069,39 @@ static bool hasPendingBackendStopFor(const NativeDpuBackendOps *ops=nullptr) {
     return (!ops || gActivation.ops==ops) &&
         (gActivation.state==ActivationState::Pending || gActivation.state==ActivationState::Draining);
 }
+// Lock-free, non-sleeping RAII guard for raw MDP MMIO register accesses.
+// Pins the board display clock-gating drain counter when sheng_display_standby_mmio_enter/exit are linked;
+// otherwise falls back to sheng_display_standby_clocks_gated (pass-through when neither is linked).
+struct DisplayMmioGuard {
+    bool active=false;
+    bool pairedExit=false;
+    DisplayMmioGuard() {
+        if(&sheng_display_standby_mmio_enter && &sheng_display_standby_mmio_exit) {
+            if(sheng_display_standby_mmio_enter()) {
+                if(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated()) {
+                    sheng_display_standby_mmio_exit();
+                } else {
+                    active=true;
+                    pairedExit=true;
+                }
+            }
+        } else if(!(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated())) {
+            active=true;
+        }
+    }
+    DisplayMmioGuard(const DisplayMmioGuard &)=delete;
+    DisplayMmioGuard &operator=(const DisplayMmioGuard &)=delete;
+    bool entered() const { return active; }
+    void release() {
+        if(pairedExit && &sheng_display_standby_mmio_exit)sheng_display_standby_mmio_exit();
+        active=false;
+        pairedExit=false;
+    }
+    ~DisplayMmioGuard() { release(); }
+};
 static bool displayMmioReadyGlobal() {
     if(&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE)!=0u)return false;
+    if(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated())return false;
     if(&sheng_display_standby_mmio_ready)return sheng_display_standby_mmio_ready();
     return !&sheng_display_standby_wait_awake && !&sheng_display_standby_notify;
 }
@@ -1164,6 +1198,7 @@ static DrainStopStatus drainPendingBackendStops(bool mmioKnownReady=false,uint64
             // only on platforms without the nonblocking readiness hook.
             const bool ready=displayMmioReadyGlobal() ||
                 (mmioKnownReady && !&sheng_display_standby_mmio_ready &&
+                 (!&sheng_display_standby_clocks_gated || !sheng_display_standby_clocks_gated()) &&
                  (!&sheng_system_sleeping || !__atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE)));
             if(ready) {
                 ref.ops->stop(ref.ops->context);
@@ -2650,8 +2685,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const unsigned count=mlSlotCount();
         if(entry<0 || entry>=int(count))return nullptr;
         const DirectSlot *pool=mlSlotPoolConst();
-        if(!ml && !directBoot && mdp && pool[entry].iova && displayMmioReady() && mdp[(kVig[0]+0x14)/4]==pool[entry].iova)
-            return "VIG0 active IOVA scans the page";
+        if(!ml && !directBoot && mdp && pool[entry].iova && displayMmioReady()) {
+            const DisplayMmioGuard mmioGuard;
+            if(mmioGuard.entered() && mdp[(kVig[0]+0x14)/4]==pool[entry].iova)
+                return "VIG0 active IOVA scans the page";
+        }
         if(entry==shownSlot)return "shownSlot scans the page";
         if(entry==pendingSlot)return "pendingSlot armed for latch";
         if(entry==stagedSlot)return "stagedSlot pre-staged for flip";
@@ -3233,13 +3271,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool sleepReplaceAuthorized(uint32_t gen=0) const {
         if(!sleepReplaceActive || !activeSleepReplaceGen)return false;
         if(gen && gen!=activeSleepReplaceGen)return false;
+        if(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated())return false;
         return &sheng_display_standby_sleep_replace_gen &&
                sheng_display_standby_sleep_replace_gen()==activeSleepReplaceGen;
     }
     bool displayMmioReadyForActiveOp() {
+        if(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated())return false;
         if(sleepReplaceActive && activeSleepReplaceGen!=0u)
             return sleepReplaceAuthorized(activeSleepReplaceGen);
         return displayMmioReady();
+    }
+    bool linearCtlFlushPending() const {
+        if(!mdp)return false;
+        const DisplayMmioGuard mmioGuard;
+        if(!mmioGuard.entered())return true;
+        return (mdp[kCtlFlush/4]&0x3)!=0;
     }
     void tryRefreshWakeFrameConfirmed(bool fromBootReplace,uint64_t capturedCycle) {
         if(fromBootReplace && sleepReplaceActive)return;
@@ -3540,6 +3586,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     bool runBootBlackReplace(uint32_t gen,bool isPreSleep,bool requirePostWake=false,uint64_t expectedWakeCycle=0ull,uint64_t expectedDisplayGen=0ull) {
         auto checkPreSleepAuth=[&]() -> bool {
+            if(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated())return false;
             return gen!=0 && &sheng_display_standby_sleep_replace_gen &&
                    sheng_display_standby_sleep_replace_gen()==gen;
         };
@@ -3597,7 +3644,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if(d->isStoppingOrStopped() || !d->isBlankIntentAuthorized())return false;
                 if(s->expectedDisplayGen && __atomic_load_n(&gDirectDisplayGen,__ATOMIC_ACQUIRE)!=s->expectedDisplayGen)return false;
                 return s->isPreSleep
-                    ? (s->gen!=0 && &sheng_display_standby_sleep_replace_gen &&
+                    ? (s->gen!=0 &&
+                       (!&sheng_display_standby_clocks_gated || !sheng_display_standby_clocks_gated()) &&
+                       &sheng_display_standby_sleep_replace_gen &&
                        sheng_display_standby_sleep_replace_gen()==s->gen)
                     : (!d->panelPowerOff && d->displayMmioReady());
             };
@@ -3796,7 +3845,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             d->clearBackendFlip(true);
             s->submitted=true;
             s->submittedBootSeq=d->bootSubmission;
-            const bool needsConfirm=d->lastFlipUsedBackend || (d->mdp && (d->mdp[kCtlFlush/4]&0x3)!=0);
+            const bool needsConfirm=d->lastFlipUsedBackend || d->linearCtlFlushPending();
             if(!needsConfirm) {
                 if(!checkStepAuth() || mach_absolute_time()>=s->deadline) { d->bootScanoutUncertain=true; s->failed=true; return kIOReturnSuccess; }
                 if(d->completeBootLatchConfirmed(caller,nullptr,s->wakeCycle)) {
@@ -4664,12 +4713,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         int wakeSlot=-1;
         pmWakeThreads.enter(currentThreadToken(),wakeSlot);
         const bool awake=sheng_display_standby_wait_awake();
+        const bool awakeReady=awake && (!&sheng_display_standby_clocks_gated || !sheng_display_standby_clocks_gated());
         pmWakeThreads.leave(wakeSlot);
         {
             BackendGuard guard(gBlankIntentLock);
             __atomic_sub_fetch(&gPhysicalWakeInFlight,1u,__ATOMIC_SEQ_CST);
         }
-        if(outAwake)*outAwake=awake;
+        if(outAwake)*outAwake=awakeReady;
         return true;
     }
     void completeStandbyOffOffGate(uint64_t expectedGen,uint64_t myEpoch) {
@@ -5072,7 +5122,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     bool programLinear(const ActiveDpuBackend &b,uint32_t iova,uint32_t stride,uint64_t &submission,
                        const OriginalLegacySwapRequest *deadlineReq,BootCaller caller,uint64_t stagedAfter,
-                       uint64_t absDeadline=0ull) {
+                       uint64_t absDeadline=0ull,bool *outMmioBlocked=nullptr) {
+        if(outMmioBlocked)*outMmioBlocked=false;
         // Serialize writes with start, unpublication and stop. A pinned idle
         // backend may decline a frame and let its own display program it.
         BackendGuard guard(gLifecycleLock);
@@ -5083,8 +5134,34 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(__atomic_load_n(&gRoutingDetached,__ATOMIC_ACQUIRE) ||
            (caller==BootCaller::Teardown && !ownsDirectSubmission()) ||
            (stagedAfter && stagedAfter!=__atomic_load_n(&gScanoutSubmission,__ATOMIC_ACQUIRE)))return false;
-        if(__atomic_load_n(&gDpuBackendGen,__ATOMIC_ACQUIRE)!=b.gen ||
-           !displayMmioReadyForActiveOp() || submitDeadlineExpired(deadlineReq,absDeadline))return false;
+        if(__atomic_load_n(&gDpuBackendGen,__ATOMIC_ACQUIRE)!=b.gen)return false;
+        if(!mdp || !displayMmioReadyForActiveOp()) {
+            if(outMmioBlocked)*outMmioBlocked=true;
+            return false;
+        }
+        const bool checkFlipSince=deadlineReq && backendFlipDeferred && backendFlipRequest==deadlineReq;
+        const uint64_t flipSince=checkFlipSince?backendFlipSince:0ull;
+        const uint64_t reslotStart=deadlineReq?reslotSince(deadlineReq):0ull;
+        auto expiredNow=[&]() -> bool {
+            const uint64_t now=mach_absolute_time();
+            if(absDeadline && now>=absDeadline)return true;
+            if(checkFlipSince && now>=flipSince) {
+                uint64_t ns=0;absolutetime_to_nanoseconds(now-flipSince,&ns);
+                if(ns>=kBackendFlipRetryNs)return true;
+            }
+            if(reslotStart && now>=reslotStart) {
+                uint64_t ns=0;absolutetime_to_nanoseconds(now-reslotStart,&ns);
+                if(ns>=kBackendFlipRetryNs)return true;
+            }
+            return false;
+        };
+        if(expiredNow())return false;
+        const DisplayMmioGuard mmioGuard;
+        if(!mmioGuard.entered()) {
+            if(outMmioBlocked)*outMmioBlocked=true;
+            return false;
+        }
+        if(expiredNow())return false;
         // Invalidate older polls before the first write, in hardware order.
         submission=__atomic_add_fetch(&gScanoutSubmission,1ull,__ATOMIC_ACQ_REL);
         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
@@ -5269,10 +5346,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return FlipOutcome::NeedsReslot;
         }
         if(!reserveSlot())return FlipOutcome::Busy;
-        if(!programLinear(b,iova,effStride,submission,deadlineReq,caller,stagedAfter,absDeadline)) {
+        bool mmioBlocked=false;
+        if(!programLinear(b,iova,effStride,submission,deadlineReq,caller,stagedAfter,absDeadline,&mmioBlocked)) {
             rollbackPendingSubmit();
-            lastFlipContended=true;
             hasBackendLayout=false;
+            if(mmioBlocked)return FlipOutcome::Unsubmitted;
+            lastFlipContended=true;
             return FlipOutcome::Busy;
         }
         pendingStride=effStride;
@@ -5718,6 +5797,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const bool slept=systemSleepingNow();
         sheng_display_standby_notify(false);
         const bool notifiedReady=!slept && !&sheng_display_standby_wait_awake &&
+            (!&sheng_display_standby_clocks_gated || !sheng_display_standby_clocks_gated()) &&
             (!&sheng_display_standby_mmio_ready || sheng_display_standby_mmio_ready());
         BackendGuard guard(gBlankIntentLock);
         if(!ownsBlankIntentLocked() || gStandbyEntryPending || gBlankIntentStandbyOff)return;
@@ -5792,7 +5872,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                             BackendGuard guard(gBlankIntentLock);
                             physClosed=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff;
                         }
-                        displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed) && !systemSleepingNow();
+                        displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed) && !systemSleepingNow() &&
+                            (!&sheng_display_standby_clocks_gated || !sheng_display_standby_clocks_gated());
                     }
                 }
             }
@@ -6229,7 +6310,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                         runOffGateWake=true;
                     }
                 } else {
-                    displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed);
+                    displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed) &&
+                        (!&sheng_display_standby_clocks_gated || !sheng_display_standby_clocks_gated());
                 }
             }
             IOLockUnlock(lock);
@@ -6256,6 +6338,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 }
             }
             if(!authorized)return false;
+        }
+        if(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated()) {
+            displayAwakeConfirmed=false;
+            return false;
         }
         return displayAwakeConfirmed;
     }
@@ -6731,8 +6817,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             uint64_t confirm=0;
             latchedNow=b.ops->pollLatched(b.ops->context,&confirm);
+        } else if(mdp) {
+            const DisplayMmioGuard mmioGuard;
+            if(!mmioGuard.entered()) {
+                backendConfirmSuspended=true;
+                if(!sleepReplaceActive)armSuspendedConfirmPoll();
+                terminalHandled=true;
+                return false;
+            }
+            latchedNow=(mdp[kCtlFlush/4]&0x3)==0;
         } else {
-            latchedNow=!mdp || (mdp[kCtlFlush/4]&0x3)==0;
+            latchedNow=true;
         }
         absolutetime_to_nanoseconds(mach_absolute_time()-backendBootConfirmSince,&ns);
         if(ns>=kBackendConfirmTimeoutNs){b.release();return failConfirmation();}
@@ -6867,7 +6962,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(o==FlipOutcome::Busy && !backendFlipExpired(mach_absolute_time())) {armBackendFlipRetry();return true;}
             if(o==FlipOutcome::Submitted) {
                 clearBackendFlip();
-                const bool needsConfirm=lastFlipUsedBackend || (mdp && (mdp[kCtlFlush/4]&0x3)!=0);
+                const bool needsConfirm=lastFlipUsedBackend || linearCtlFlushPending();
                 if(needsConfirm) {
                     // Wait for hardware latch confirmation before setting directBoot=true / shownSlot=-1 or
                     // resuming the blank/copy caller so the previous direct slot cannot be evicted mid-scanout.
@@ -7817,6 +7912,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             displayAwakeConfirmed=false;
             return false;
         }
+        if(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated()) {
+            displayAwakeConfirmed=false;
+            return false;
+        }
         {
             BackendGuard guard(gBlankIntentLock);
             // During standby debounce Sheng can still report accessible MMIO.
@@ -7877,6 +7976,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if(authorized && !stillSleeping) {
                     if(needWake)notifyWakeLocked();
                     wokeOk=displayMmioReady() || (!&sheng_display_standby_mmio_ready &&
+                        (!&sheng_display_standby_clocks_gated || !sheng_display_standby_clocks_gated()) &&
                         isBlankIntentAuthorized() && !systemSleepingNow() &&
                         !__atomic_load_n(&notifyOnlyWakePending,__ATOMIC_ACQUIRE));
                 }
@@ -7888,6 +7988,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 return WakeStatus::Ready;
             }
             if(!isBlankIntentAuthorized())return WakeStatus::Failed;
+            if(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated()) {
+                displayAwakeConfirmed=false;
+                return WakeStatus::Failed;
+            }
             displayAwakeConfirmed=true;
             standbyRequested=false;
             return WakeStatus::Ready;
@@ -7895,6 +7999,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // Fast path: already confirmed awake, authorized, not sleeping, no standby flags,
         // and non-blocking MMIO readiness (when linked) confirms clocks are ready.
         if(!panelPowerOff && !standbyRequested && displayAwakeConfirmed && !systemSleepingNow() &&
+           (!&sheng_display_standby_clocks_gated || !sheng_display_standby_clocks_gated()) &&
            (!&sheng_display_standby_mmio_ready || sheng_display_standby_mmio_ready())) {
             bool readyNow=false;
             {
@@ -8421,6 +8526,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             flush=pending?0x3u:0u;
         } else {
+            if(!mdp) {
+                failConfirmation();
+                return;
+            }
+            const DisplayMmioGuard mmioGuard;
+            if(!mmioGuard.entered()) {
+                backendConfirmSuspended=true;
+                if(!forSleepReplace)armSuspendedConfirmPoll();
+                return;
+            }
             flush=mdp[kCtlFlush/4];
             pending=(flush&0x3)!=0;
         }
@@ -8628,7 +8743,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         if(outcome==FlipOutcome::Unsubmitted)return BootTransition::Failed;
         clearBackendFlip();
-        const bool needsConfirm=lastFlipUsedBackend || (mdp && (mdp[kCtlFlush/4]&0x3)!=0);
+        const bool needsConfirm=lastFlipUsedBackend || linearCtlFlushPending();
         if(needsConfirm) {
             // Do not set directBoot=true or shownSlot=-1 until hardware confirms the boot latch, so the previous
             // direct slot stays pinned against eviction and blank/copy callers do not retire prematurely.
@@ -9772,7 +9887,8 @@ public:
                             BackendGuard guard(gBlankIntentLock);
                             physClosed=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff;
                         }
-                        displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed) && !systemSleepingNow();
+                        displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed) && !systemSleepingNow() &&
+                            (!&sheng_display_standby_clocks_gated || !sheng_display_standby_clocks_gated());
                     }
                 } else {
                     displayAwakeConfirmed=false;
